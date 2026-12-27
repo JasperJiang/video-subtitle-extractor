@@ -5,6 +5,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 from PySide6.QtCore import QThread, QTimer, Signal, QUrl, Qt, QSignalBlocker
 from PySide6.QtMultimedia import QMediaMetaData
@@ -18,7 +19,7 @@ from backend.migration import media
 from backend.migration.ass import AssDocument
 from backend.migration.matching import scan
 from backend.migration.queue import MigrationPlan, Operation
-from backend.migration.timeline import Point, Status, align, mapped_time, read_subtitle, validate
+from backend.migration.timeline import Point, Status, align, mapped_position, mapped_time, read_subtitle, validate
 from ui.import_directory import import_directory, remember_import
 from ui.migration_preview import Clip, SeekSteps, Timeline, stamp, button, row
 from ui.migration_queue import MigrationQueue
@@ -91,6 +92,8 @@ class MigrationInterface(QWidget):
         self.appending = False
         self.locked = self.playing = self.chain = False
         self.replay_from = None
+        self.drift_since = None
+        self.last_sync = 0
         self.cut_count = 0
         self.cues = []
         self.cue_path = None
@@ -669,19 +672,34 @@ class MigrationInterface(QWidget):
         for c in (self.a, self.b):
             if c.duration:
                 c.player.pause()
+        if self.b.player.playbackRate() != 1:
+            self.b.player.setPlaybackRate(1)
         self.play.setText("▶ 联动播放" if self.dual else "▶ 播放")
         self._show_cue()
 
     def _toggle(self):
         if self.playing:
             self._pause()
+            if self.visual:
+                ms = self.a.player.position()
+                self.a.seek(ms)
+                self.b.seek(mapped_time(self.rail.points, ms))
+                self.rail.cursor_ms = ms
             self._refresh()
             return
-        if self.editor_job:
+        if self.editor_job or not self.play.isEnabled():
             return
-        for clip in (self.a, self.b):
-            if clip.duration and not clip.isHidden():
-                clip.player.play()
+        if self.visual:
+            ms = self.a.player.position()
+            if ms >= self.a.duration-25 or mapped_time(self.rail.points, ms) >= self.b.duration-25:
+                ms = 0
+                self.a.seek(ms)
+            self._follow_b(ms, anchor=True)
+            self.a.player.play()
+        else:
+            for clip in (self.a, self.b):
+                if clip.duration and not clip.isHidden():
+                    clip.player.play()
         self.playing = True
         self._show_cue()
         self.play.setText("暂停")
@@ -736,12 +754,66 @@ class MigrationInterface(QWidget):
         else:
             self.b.seek(ms)
 
-    def _tick(self):
-        ms = self.a.player.position()
-        if self.visual:
-            target = mapped_time(self.rail.points, ms)
-            if abs(self.b.player.position()-target) > 130:
+    @staticmethod
+    def _frame_time(clip):
+        # 跳转后解码器可能暂时仍显示旧帧，此时优先使用新位置。
+        position = clip.player.position()
+        pts = clip.sink.videoFrame().startTime()
+        if pts >= 0 and abs(pts/1000-position) < 100:
+            return round(pts/1000)
+        return position
+
+    def _follow_b(self, ms, *, anchor=False):
+        """A 是主时钟。起播、跳转和越过删减区时立即对齐，其余时间让 B 连续解码。"""
+        target, rate = mapped_position(self.rail.points, ms)
+        player = self.b.player
+        if target < 0 or target >= self.b.duration or rate == 0:
+            if player.isPlaying():
+                player.pause()
+            if player.position() != max(0, min(target, self.b.duration)):
                 self.b.seek(target)
+            return
+
+        # 尚未核对的倒序点不能交给播放器倒放，导出前仍需通过 validate。
+        rate = rate if rate > 0 else 1.0
+        if abs(player.playbackRate()-rate) > 1e-6:
+            player.setPlaybackRate(rate)
+        now = monotonic()
+        start = not player.isPlaying()
+        if anchor or start:
+            if player.position() != target:
+                self.b.seek(target)
+            self.last_sync = now
+            self.drift_since = None
+            if start:
+                player.play()
+            return
+
+        # 两个播放器的 position 更新并不同步。用解码帧时间判断持续偏差，
+        # 避免高码率视频还未完成上一次定位就被下一次定位打断。
+        drift = target - self._frame_time(self.b)
+        if abs(drift) <= 50 or now-self.last_sync < .45:
+            self.drift_since = None
+        elif self.drift_since is None:
+            self.drift_since = now
+        elif now-self.drift_since >= .12:
+            self.b.seek(target)
+            self.last_sync = now
+            self.drift_since = None
+
+    def _preview_times(self, ms):
+        target, rate = mapped_position(self.rail.points, ms)
+        hint = "（等待片头）" if target < 0 else "（跳过删减段）" if rate == 0 else ""
+        self.where.setText(f"A {stamp(ms)} → B {stamp(self.b.player.position())}{hint}")
+        if not self.playing or not self.offset.hasFocus():
+            with QSignalBlocker(self.offset):
+                self.offset.setValue((target-ms)/1000)
+
+    def _tick(self):
+        ms = self._frame_time(self.a) if self.visual else self.a.player.position()
+        if self.visual:
+            self._follow_b(ms)
+            self._preview_times(ms)
             self.rail.cursor_ms = ms
             self.rail.update()
         if self.replay_from is not None and ms-self.replay_from >= 5000:
@@ -772,17 +844,21 @@ class MigrationInterface(QWidget):
                     break
         self.a.seek(ms)
         self.rail.cursor_ms = ms
-        if self.dual:
+        if self.visual and self.playing:
+            self._follow_b(ms, anchor=True)
+        elif self.dual:
             self.b.seek(mapped_time(self.rail.points, ms) if self.visual else ms)
         self._refresh()
 
     def _scrub_b(self, ms):
         self._pause()
         if self.visual and not self.locked:
-            # 联动播放后拖动 B，应在当前画面校时，避免改写上一个匹配点。
-            if self.point and abs(self.point.source-self.a.player.position()) >= 10:
-                self.rail.index = -1
             self._adjust((ms-self.a.player.position())/1000)
+        elif self.visual:
+            # 已确认的时间轴单调递增。拖动 B 时反查 A，避免一起播放时跳回旧位置。
+            source = bisect_right(range(self.a.duration+1), ms,
+                                  key=lambda t: mapped_time(self.rail.points, t)) - 1
+            self._seek_preview(max(0, source), snap=False)
         else:
             self.b.seek(ms)
 
@@ -821,6 +897,9 @@ class MigrationInterface(QWidget):
             self._refresh()
             return
         self._pause()
+        # 联动播放后拖动 B 或微调偏移，都应在当前画面校时。
+        if self.point and abs(self.point.source-self.a.player.position()) >= 10:
+            self.rail.index = -1
         if not self.point:
             self._add()
         delta = round(seconds*1000)
@@ -988,11 +1067,8 @@ class MigrationInterface(QWidget):
             self.undo.setEnabled(not self.removed or all(abs(q.source-self.removed.source) >= 10 for q in points))
             self.cut.setEnabled(bool(p and (p.skip_until_next or self.rail.index < len(points)-1)))
             self.cut.setChecked(bool(p and p.skip_until_next))
-            x, y = (p.source, p.target) if p else (self.a.player.position(), self.b.player.position())
-            self.where.setText(f"A {stamp(x)} → B {stamp(y)}")
+            self._preview_times(self.a.player.position())
             self.add.setEnabled(ready and all(abs(q.source-self.a.player.position()) >= 10 for q in points))
-            with QSignalBlocker(self.offset):
-                self.offset.setValue((y-x)/1000)
             for btn in self.ratings:
                 btn.setEnabled(bool(p) or (ready and not points))
                 btn.setChecked(bool(p and p.judgement == btn.text()))

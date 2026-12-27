@@ -63,16 +63,22 @@ def validate(points, duration):
 
 
 def mapped_time(points, ms):
+    return mapped_position(points, ms)[0]
+
+
+def mapped_position(points, ms):
+    """同一段映射同时决定导出的时间码和联动预览时 B 相对 A 的播放速度。"""
     if not points:
-        return ms
+        return ms, 1.0
     idx = bisect_right(points, ms, key=lambda p: p.source)
     if idx == 0 or idx == len(points):
-        return ms + (points[0] if idx == 0 else points[-1]).offset
+        return ms + (points[0] if idx == 0 else points[-1]).offset, 1.0
     left, right = points[idx-1:idx+1]
     if left.skip_until_next:
-        return left.target
-    ratio = (ms-left.source) / (right.source-left.source)
-    return left.target + round(ratio * (right.target-left.target))
+        return left.target, 0.0
+    span = right.source - left.source
+    delta = right.target - left.target
+    return left.target + round((ms-left.source) / span * delta), delta / span
 
 
 def read_srt(path):

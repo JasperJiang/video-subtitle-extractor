@@ -1246,6 +1246,75 @@ class MigrationUiTest(unittest.TestCase):
         self.assertEqual(w.queue.current.result.name, "B-C.mp4")
         self.assertEqual(read_srt(w.queue.current.result.with_suffix(".srt"))[0].start.ordinal, 200)
 
+    def test_play_from_adjusted_b_and_recover_stopped_target(self):
+        w = self.w
+        w.a.selected.emit(self.a)
+        w.b.selected.emit(self.b)
+        self.wait(lambda: w.a.duration and w.b.duration)
+        w._browse(500)
+        w.b.slider.setValue(1250)
+        w.ratings[0].click()
+        first = w.point
+        w.b.seek(500)  # 模拟 B 仍停在旧位置
+        w.play.click()
+        self.assertEqual(w.b.player.position(), 1250)
+        self.wait(lambda: w.a.player.position() >= 900 and w.b.player.position() >= 1650)
+        self.assertNotIn("A 00:00.5", w.where.text())
+        w.b.player.pause()
+        w.b.seek(250)
+        self.wait(lambda: w.b.player.isPlaying() and w.b.player.position() >= 1650)
+        w.play.click()
+        ms = w.a.player.position()
+        self.assertEqual(w.b.player.position(), ms+750)
+        w.plus.click()
+        self.assertEqual((first.source, first.target, first.status), (500, 1250, Status.MATCH))
+        self.assertEqual((w.point.source, w.point.target), (ms, ms+850))
+        w.play.click()
+        self.wait(lambda: w.a.player.position() > ms+250 and w.b.player.position() > ms+1100)
+        w.play.click()
+        self.assertEqual(w.b.player.position()-w.a.player.position(), 850)
+
+    def test_playback_follows_segment_speed_and_locked_b_seek(self):
+        w = self.w
+        w.a.selected.emit(self.a)
+        w.b.selected.emit(self.b)
+        self.wait(lambda: w.a.duration and w.b.duration)
+        points = [Point(500, 750, Status.MATCH), Point(2500, 3250, Status.MATCH)]
+        w.rail.points = points
+        w.locked = True
+        w._select(0)
+        w.b.slider.setValue(1375)
+        self.assertEqual((w.a.player.position(), w.b.player.position()), (1000, 1375))
+        w.play.click()
+        self.assertAlmostEqual(w.b.player.playbackRate(), 1.25)
+        self.wait(lambda: w.a.player.position() >= 1500 and w.b.player.position() >= 1900)
+        w._seek_preview(2600, snap=False)
+        self.assertEqual(w.b.player.position(), 3350)
+        self.assertAlmostEqual(w.b.player.playbackRate(), 1)
+        w.play.click()
+        self.assertTrue(w.locked)
+        self.assertEqual([(p.source, p.target) for p in points], [(500, 750), (2500, 3250)])
+
+    def test_playback_waits_for_negative_offset_and_crosses_cut(self):
+        w = self.w
+        w.a.selected.emit(self.a)
+        w.b.selected.emit(self.b)
+        self.wait(lambda: w.a.duration and w.b.duration)
+        w.rail.points = [Point(1000, 500, Status.MATCH, skip_until_next=True),
+                         Point(1750, 750, Status.MATCH)]
+        w._browse(0)
+        w.play.click()
+        self.assertFalse(w.b.player.isPlaying())
+        self.assertIn("等待片头", w.where.text())
+        self.wait(lambda: w.b.player.isPlaying() and w.b.player.position() > 0)
+        w._seek_preview(1250, snap=False)
+        self.assertFalse(w.b.player.isPlaying())
+        self.assertEqual(w.b.player.position(), 500)
+        self.assertIn("跳过删减段", w.where.text())
+        self.wait(lambda: w.a.player.position() > 2000 and w.b.player.position() > 950)
+        w.play.click()
+        self.assertEqual(w.b.player.position(), w.a.player.position()-1000)
+
     def test_seek_keys_preserve_mapping_and_input_focus(self):
         from PySide6.QtCore import Qt
         from PySide6.QtTest import QTest
