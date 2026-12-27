@@ -9,6 +9,7 @@ from qfluentwidgets import (PushButton, ConfigValidator, ConfigItem, PlainTextEd
 from backend.config import tr
 from backend.tools.python_runner import AsyncPythonRunner
 from ui.icon.my_fluent_icon import MyFluentIcon
+from ui.import_directory import import_directory, remember_import
 
 class Option:
     def __init__(self):
@@ -73,11 +74,6 @@ class TimelineSyncInterface(QWidget):
         # 操作按钮容器
         button_container = CardWidget()
         button_container.setMinimumHeight(60)
-        button_container.setStyleSheet("""
-            background-color: #fcfdfe;
-            border: 1px solid #eeeff0;
-            border-radius: 6px;
-        """)
         button_layout = QHBoxLayout()
         button_layout.setContentsMargins(16, 16, 16, 16)
         button_layout.setSpacing(8)
@@ -115,13 +111,10 @@ class TimelineSyncInterface(QWidget):
         self.append_log_signal.connect(self.append_output)
         
     def choose_path(self, target, name, option, placeholder, filters=None):
-        """选择保存目录"""
-        last_source_video = "./" if not option.value else option.value
-        selected = QFileDialog.getOpenFileName(
-            self, name, last_source_video, filters)
-        if len(selected) >= 1 and selected[0] == "":
+        path, _ = QFileDialog.getOpenFileName(self, name, import_directory(), filters or "")
+        if not path:
             return
-        path, _ = selected 
+        remember_import(path)
         option.value = path
         target.setContent(placeholder if not option.value else option.value)
 

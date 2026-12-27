@@ -10,6 +10,7 @@ from PySide6.QtGui import QTextCharFormat, QColor
 from PySide6 import QtWidgets
 from qfluentwidgets import (PushButton, CardWidget, PlainTextEdit, FluentIcon)
 from ui.setting_interface import SettingInterface
+from ui.import_directory import import_directory, remember_import
 from ui.component.video_display_component import VideoDisplayComponent
 from ui.component.task_list_component import TaskListComponent, TaskStatus, TaskOptions
 from ui.icon.my_fluent_icon import MyFluentIcon
@@ -18,7 +19,7 @@ from backend.tools.subtitle_extractor_remote_call import SubtitleExtractorRemote
 from backend.tools.process_manager import ProcessManager
 
 class HomeInterface(QWidget):
-    progress_signal = Signal(int, int, int, bool, int) 
+    progress_signal = Signal(object, float, float, float, bool)
     append_log_signal = Signal(list)
     task_error_signal = Signal(object)
     def __init__(self, parent=None):
@@ -62,7 +63,7 @@ class HomeInterface(QWidget):
         self.video_display_component = VideoDisplayComponent(self)
         self.video_display_component.ab_sections_changed.connect(self.ab_sections_changed)
         self.video_display_component.selections_changed.connect(self.selections_changed)
-        left_layout.addWidget(self.video_display_component)
+        left_layout.addWidget(self.video_display_component, 3)
         
         # 获取视频显示和滑块的引用
         self.video_display = self.video_display_component.video_display
@@ -82,7 +83,7 @@ class HomeInterface(QWidget):
         output_layout.setContentsMargins(0, 0, 0, 0)
         output_layout.addWidget(self.output_text)
         output_container.setLayout(output_layout)
-        left_layout.addWidget(output_container)
+        left_layout.addWidget(output_container, 1)
 
         main_layout.addLayout(left_layout, 2)
 
@@ -149,7 +150,7 @@ class HomeInterface(QWidget):
     def slider_changed(self, value):
         if self.video_cap is not None and self.video_cap.isOpened():
             frame_no = self.video_slider.value()
-            self.video_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no)
+            self.video_cap.set(cv2.CAP_PROP_POS_FRAMES, frame_no - 1)
             ret, frame = self.video_cap.read()
             if ret:
                 # 更新预览图像
@@ -367,11 +368,11 @@ class HomeInterface(QWidget):
                             # 更新任务状态为已完成
                             task = self.task_list_component.get_task(self.current_processing_task_index)
                             if process.exitcode == 0 and task and task.status == TaskStatus.PROCESSING:
-                                self.progress_signal.emit(100, 100, 100, True, 100)
                                 # 任务完成, 更新输出路径为只读
                                 task.output_path = output_path
                                 self.task_list_component.update_task_status(self.current_processing_task_index, TaskStatus.COMPLETED)
-                            else:
+                                self.progress_signal.emit(task, 100, 100, 100, True)
+                            elif task and task.status == TaskStatus.PROCESSING:
                                 self.task_list_component.update_task_status(self.current_processing_task_index, TaskStatus.FAILED)
                             
                         except Exception as e:
@@ -423,6 +424,7 @@ class HomeInterface(QWidget):
         except Exception as e:
             traceback.print_exc()
             SubtitleExtractorRemoteCall.remote_call_catch_error(queue, e)
+            raise
         finally:
             if sr:
                 sr.isFinished = True
@@ -443,7 +445,14 @@ class HomeInterface(QWidget):
         """
 
         subtitle_extractor_remote_caller = SubtitleExtractorRemoteCall()
-        subtitle_extractor_remote_caller.register_update_progress_callback(self.progress_signal.emit)
+        task = self.task_list_component.get_task(self.current_processing_task_index)
+
+        def report_progress(ocr, frame_extract, total, finished, post):
+            # 最终完成由主进程确认，避免子进程尚未退出就清空任务索引。
+            if not finished:
+                self.progress_signal.emit(task, ocr, frame_extract, post, False)
+
+        subtitle_extractor_remote_caller.register_update_progress_callback(report_progress)
         subtitle_extractor_remote_caller.register_log_callback(self.append_log_signal.emit)
         subtitle_extractor_remote_caller.register_manage_process_callback(lambda pid: (
                 ProcessManager.instance().add_pid(pid),
@@ -477,39 +486,31 @@ class HomeInterface(QWidget):
         self.run_button.setVisible(True)
         self.stop_button.setVisible(False)
         self.se = None
-        # 重置视频滑块
-        self.video_slider.setValue(1)
         # 重置当前处理任务索引
         self.current_processing_task_index = -1
 
-    @Slot(int, bool)
-    def update_progress(self, progress_remover, progress_finder, progress_total, isFinished, progress_post=0):
-        try:
-            pos = min(self.frame_count - 1, int(progress_remover / 100 * self.frame_count))
+    @Slot(object, float, float, float, bool)
+    def update_progress(self, task, ocr, frame_extract, post, finished):
+        index = self.current_processing_task_index
+        if task is None or self.task_list_component.get_task(index) is not task:
+            return
+        if task.status != (TaskStatus.COMPLETED if finished else TaskStatus.PROCESSING):
+            return
+
+        # 每次运行时任务进度都会清零，不能按表格行号缓存上一次的进度。
+        weighted = int((90 * ocr + 5 * frame_extract + 5 * post) / 100)
+        displayed = 100 if finished else min(99, weighted)
+        if displayed <= task.progress:
+            return
+        self.task_list_component.update_task_progress(index, displayed)
+
+        # 滑块指向被识别的帧，切换预览时不要拖动其他视频的滑块。
+        if self.video_path == task.path and self.frame_count:
+            pos = max(1, min(self.frame_count, round(ocr * self.frame_count / 100)))
             if pos != self.video_slider.value():
                 self.video_slider.setValue(pos)
-
-            # 更新任务进度（加权：帧提取5% + OCR 90% + 后处理5%）
-            if self.current_processing_task_index >= 0:
-                displayed = min(100, int(progress_remover * 0.9 + progress_finder * 0.05 + progress_post * 0.05))
-                # 确保进度不会回退
-                if not hasattr(self, '_last_task_progress'):
-                    self._last_task_progress = {}
-                task_idx = self.current_processing_task_index
-                last_progress = self._last_task_progress.get(task_idx, -1)
-                if displayed >= last_progress or isFinished:
-                    self._last_task_progress[task_idx] = displayed
-                    self.task_list_component.update_task_progress(
-                        task_idx,
-                        displayed,
-                    )
-            
-            # 检查是否完成
-            if isFinished:
-                self.processing_finished()
-        except Exception as e:
-            # 捕获任何异常，防止崩溃
-            print(f"更新进度时出错: {str(e)}")
+        if finished:
+            self.processing_finished()
 
     @Slot(list)
     def append_log(self, log):
@@ -585,7 +586,7 @@ class HomeInterface(QWidget):
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(
             self,
             tr['SubtitleExtractorGUI']['Open'],
-            "",
+            import_directory(),
             "All Files (*.*);;MP4 Files (*.mp4);;FLV Files (*.flv);;WMV Files (*.wmv);;AVI Files (*.avi)"
         )
         if files:
@@ -597,6 +598,9 @@ class HomeInterface(QWidget):
                     files_loaded.append(path)
                 else:
                     self.append_output(f"{tr['SubtitleExtractorGUI']['OpenVideoFailed']}: {path}")
+            if not files_loaded:
+                return
+            remember_import(files_loaded[-1])
             # 正序添加, 确保任务列表顺序一致
             for path in reversed(files_loaded):
                 # 添加到任务列表
@@ -624,4 +628,3 @@ class HomeInterface(QWidget):
         except Exception as e:
             print(f"Error during close window:", e)
         super().closeEvent(event)
-    

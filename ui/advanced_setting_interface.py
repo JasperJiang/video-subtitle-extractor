@@ -1,6 +1,7 @@
 """
 @desc: 高级设置页面
 """
+
 import sys
 
 from PySide6 import QtWidgets, QtCore, QtGui
@@ -10,6 +11,7 @@ from qfluentwidgets import (ScrollArea, ExpandLayout, CardWidget, SubtitleLabel,
                            SettingCardGroup, RangeSettingCard, SwitchSettingCard,
                            HyperlinkCard, PrimaryPushSettingCard, ComboBoxSettingCard, PushSettingCard,
                            MessageBox)
+from backend.branding import MAC_APP_NAME
 from backend.config import config, tr, VERSION, PROJECT_HOME_URL, PROJECT_ISSUES_URL, PROJECT_RELEASES_URL
 from backend.tools.version_service import VersionService
 from backend.tools.concurrent import TaskExecutor
@@ -20,7 +22,6 @@ class AdvancedSettingInterface(ScrollArea):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.parent = parent
         self.version_manager = VersionService()
         self.__initWidget()
 
@@ -55,13 +56,18 @@ class AdvancedSettingInterface(ScrollArea):
         self.advanced_group.addSettingCard(self.threshold_text_similarity)
         self.advanced_group.addSettingCard(self.drop_score)
         self.advanced_group.addSettingCard(self.subtitle_area_deviation_rate)
-        self.advanced_group.addSettingCard(self.save_directory)
-        self.advanced_group.addSettingCard(self.check_update_on_startup)
+        if sys.platform != "darwin":
+            self.advanced_group.addSettingCard(self.save_directory)
+            self.advanced_group.addSettingCard(self.check_update_on_startup)
+        else:
+            self.save_directory.hide()
+            self.check_update_on_startup.hide()
         self.expandLayout.addWidget(self.advanced_group)
 
         self.video_sub_finder_group.addSettingCard(self.video_sub_finder_cpu_cores)
         self.video_sub_finder_group.addSettingCard(self.video_sub_finder_decoder)
-        self.expandLayout.addWidget(self.video_sub_finder_group)
+        if sys.platform != "darwin":
+            self.expandLayout.addWidget(self.video_sub_finder_group)
 
         self.dev_group.addSettingCard(self.debug_ocr_loss)
         self.dev_group.addSettingCard(self.debug_no_delete_cache)
@@ -258,7 +264,7 @@ class AdvancedSettingInterface(ScrollArea):
             url=PROJECT_HOME_URL,
             text=PROJECT_HOME_URL,
             icon=FluentIcon.GITHUB,
-            title=tr["Setting"]["ProjectLinkTitle"],
+            title=MAC_APP_NAME if sys.platform == "darwin" else tr["Setting"]["ProjectLinkTitle"],
             content=tr["Setting"]["ProjectLinkDesc"],
             parent=self.about_group
         )
@@ -307,21 +313,7 @@ class AdvancedSettingInterface(ScrollArea):
         folder = QFileDialog.getExistingDirectory(
             self, tr['Setting']['ChooseDirectory'], last_save_directory)
         if not folder:
-            folder = ""
+            return
 
         config.set(config.saveDirectory, folder)
         self.save_directory.setContent(tr["Setting"]["SaveDirectoryDefault"] if not config.saveDirectory.value else config.saveDirectory.value)
-            
-    def macos_scrollarea_issue_workaround(self):
-        if sys.platform != "darwin":
-            return
-        self.verticalScrollBar().setValue(0)
-        self.scrollWidget.adjustSize()
-        self.expandLayout.update()
-        self.expandLayout.activate()
-        
-    def resizeEvent(self, event):
-        # macos_scrollarea_issue_workaround
-        if sys.platform == "darwin":
-            self.verticalScrollBar().setValue(0)
-        super().resizeEvent(event)

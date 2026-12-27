@@ -1,4 +1,5 @@
 import os
+from time import monotonic
 import re
 from multiprocessing import Queue, Process
 import cv2
@@ -133,16 +134,22 @@ def ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, option
     """
     data = {'i': 1}
     # 初始化文本识别对象
+    from backend.config import config
+    config.language.value = options.REC_CHAR_TYPE
+    config.mode.value = options.MODE
     text_recogniser = OcrRecogniser()
     text_recogniser.hardware_accelerator = options.HARDWARD_ACCELERATOR
     # 丢失字幕的存储路径
     ocr_loss_debug_path = os.path.join(os.path.abspath(os.path.splitext(video_path)[0]), 'loss')
     # 删除之前的缓存垃圾
-    if os.path.exists(ocr_loss_debug_path):
+    if options.LOSS_DIR:
+        ocr_loss_debug_path = options.LOSS_DIR
+    elif options.DEBUG_OCR_LOSS and os.path.exists(ocr_loss_debug_path):
         shutil.rmtree(ocr_loss_debug_path, True)
 
     raw_subtitles = []
     processed_count = 0
+    next_preview = 0
     try:
         while True:
             try:
@@ -155,6 +162,13 @@ def ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, option
                 data['i'] = frame_no
                 extract_subtitles(data, text_recogniser, frame, raw_subtitles, sub_area, options, dt_box,
                                     rec_res, ocr_loss_debug_path)
+                if options.PREVIEW and monotonic() >= next_preview:
+                    next_preview = monotonic() + .6
+                    scale = min(1, 640 / frame.shape[1], 360 / frame.shape[0])
+                    small = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+                    ok, data_jpg = cv2.imencode(".jpg", small)
+                    if ok:
+                        progress_queue.put((-3, data_jpg.tobytes()))
                 processed_count += 1
                 progress_queue.put((frame_no, processed_count))
             except Exception as e:

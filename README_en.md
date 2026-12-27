@@ -1,6 +1,6 @@
 [简体中文](README.md) | English
 
-<p align="center"><img src="https://github.com/YaoFANGUK/video-subtitle-extractor/raw/main/design/icon_1024.png" alt="VSE Logo" width="128"/></p>
+<p align="center"><img src="design/macos-app.png" alt="字幕工坊" width="128"/></p>
 
 ## Introduction
 

@@ -1,13 +1,30 @@
 import sys
 import cv2
 from PySide6.QtWidgets import QWidget, QVBoxLayout
-from PySide6.QtCore import Qt, Signal, QRect, QRectF, QObject, QEvent
+from PySide6.QtCore import Qt, Signal, QRect, QRectF, QEvent
 from PySide6.QtGui import QAction, QShortcut, QCursor
 from PySide6 import QtCore, QtWidgets, QtGui 
 from qfluentwidgets import qconfig, CardWidget, HollowHandleStyle, RoundMenu
 
 from backend.config import config, tr
 from backend.bean.subtitle_area import SubtitleArea
+
+
+class PreviewFrame(QWidget):
+    """预览随可用宽高等比缩放，选区事件坐标始终相对于实际图像。"""
+
+    def __init__(self, display):
+        super().__init__()
+        self.display = display
+        display.setParent(self)
+        self.setMinimumSize(320, 180)
+
+    def resizeEvent(self, event):
+        size = QtCore.QSize(16, 9).scaled(event.size(), Qt.KeepAspectRatio)
+        rect = QRect(QtCore.QPoint(), size)
+        rect.moveCenter(self.rect().center())
+        self.display.setGeometry(rect)
+
 
 class VideoDisplayComponent(QWidget):
     """视频显示组件，包含视频预览和选择框功能"""
@@ -18,7 +35,6 @@ class VideoDisplayComponent(QWidget):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.parent = parent
         
         # 初始化变量
         self.is_drawing = False
@@ -73,7 +89,6 @@ class VideoDisplayComponent(QWidget):
         video_layout = QVBoxLayout()
         video_layout.setSpacing(0)
         video_layout.setContentsMargins(2, 2, 2, 2)
-        video_layout.setAlignment(Qt.AlignCenter)
         
         # 创建内部黑色背景容器
         self.black_container = QWidget(self)
@@ -88,7 +103,6 @@ class VideoDisplayComponent(QWidget):
         black_layout = QVBoxLayout()
         black_layout.setContentsMargins(0, 0, 0, 0)
         black_layout.setSpacing(0)
-        black_layout.setAlignment(Qt.AlignCenter)
         
         # 视频显示标签
         self.video_display = QtWidgets.QLabel()
@@ -98,7 +112,7 @@ class VideoDisplayComponent(QWidget):
             border-top-right-radius: 10px;
             border: 0px solid transparent;
         """)
-        self.video_display.setMinimumSize(self.video_preview_width, self.video_preview_height)
+        self.video_display.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Ignored)
         
         self.video_display.setMouseTracking(True)
         self.video_display.setScaledContents(True)
@@ -122,29 +136,7 @@ class VideoDisplayComponent(QWidget):
         
         # 视频预览区域
         self.video_display.setObjectName('videoDisplay')
-        # black_layout.addWidget(self.video_display, 0, Qt.AlignCenter)
-        # 创建一个容器来保持比例
-        ratio_container = QWidget()
-        ratio_layout = QVBoxLayout(ratio_container)
-        ratio_layout.setContentsMargins(0, 0, 0, 0)
-        ratio_layout.addWidget(self.video_display)
-
-        # 设置固定的宽高比
-        ratio_container.setFixedHeight(ratio_container.width() * 9 // 16)
-        ratio_container.setMinimumWidth(self.video_preview_width)
-
-        # 添加到布局
-        black_layout.addWidget(ratio_container)
-
-        # 添加一个事件过滤器来处理大小变化
-        class RatioEventFilter(QObject):
-            def eventFilter(self, obj, event):
-                if event.type() == QEvent.Resize:
-                    obj.setFixedHeight(obj.width() * 9 // 16)
-                return False
-
-        ratio_filter = RatioEventFilter(ratio_container)
-        ratio_container.installEventFilter(ratio_filter)
+        black_layout.addWidget(PreviewFrame(self.video_display), 1)
 
         # 进度条和滑块容器
         control_container = QWidget(self)
@@ -943,7 +935,7 @@ class VideoDisplayComponent(QWidget):
 
     def __init_context_menu(self):
         """初始化右键菜单"""
-        self.context_menu = RoundMenu()
+        self.context_menu = RoundMenu(parent=self)
 
         self.action_delete_selection = QAction(tr['SubtitleExtractorGUI']['DeleteSelection'], self)
         self.action_delete_selection.setShortcut("DELETE")

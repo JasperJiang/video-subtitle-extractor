@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 from qfluentwidgets import (qconfig, ConfigItem, QConfig, OptionsValidator, BoolValidator, OptionsConfigItem, 
                             EnumSerializer, RangeValidator, RangeConfigItem, ConfigValidator)
+from backend.branding import APP_ID
 from backend.tools.constant import SubtitleArea, VideoSubFinderDecoder
 import configparser
 
@@ -54,6 +55,7 @@ class Config(QConfig):
     mode = OptionsConfigItem("Main", "Mode", "fast",  OptionsValidator(["auto", "fast", "accurate"]))
     # 是否生成TXT文本字幕
     generateTxt = ConfigItem("Main", "GenerateTxt", False, BoolValidator())
+    queueByDefault = ConfigItem("Migration", "QueueByDefault", True, BoolValidator())
     # 每张图中同时识别6个文本框中的文本，GPU显存越大，该数值可以设置越大
     recBatchNumber = RangeConfigItem("Main", "RecBatchNumber", 6, RangeValidator(1, 100))
     # DB算法每个batch识别多少张，默认为10
@@ -97,7 +99,10 @@ class Config(QConfig):
     # VideoSubFinder 视频解码组件
     videoSubFinderDecoder = OptionsConfigItem("Main", "VideoSubFinderDecoder", VideoSubFinderDecoder.OPENCV, OptionsValidator(VideoSubFinderDecoder), EnumSerializer(VideoSubFinderDecoder))
 
+MAC_BUNDLE = os.environ.get("VSE_MAC_BUNDLE") == "1"
 CONFIG_FILE = 'config/config.json'
+if MAC_BUNDLE:
+    CONFIG_FILE = str(Path.home() / "Library/Application Support" / APP_ID / "config.json")
 config = Config()
 qconfig.load(CONFIG_FILE, config)
 
