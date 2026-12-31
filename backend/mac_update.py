@@ -158,6 +158,9 @@ def stage(session, release, installed, report, check):
         finally:
             subprocess.run(["/usr/bin/hdiutil", "detach", mount], check=True, timeout=90,
                            stdout=subprocess.DEVNULL)
+        # hdiutil 会保留调用方创建的空挂载点。安装助手只应收到新版应用。
+        if mount.exists():
+            mount.rmdir()
         image.unlink()
         check()
         validate_app(work/APP, release.version)

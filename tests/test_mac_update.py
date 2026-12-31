@@ -70,6 +70,25 @@ class UpdateTest(unittest.TestCase):
             update.fetch_image(session, self.release, self.root, MagicMock(), MagicMock())
         self.assertEqual(session.get.call_count, 1)
 
+    def test_stage_removes_empty_mount_directory(self):
+        installed = self.root/update.APP
+        installed.mkdir()
+
+        def fetch(session, release, work, report, check):
+            image = work/self.name
+            image.touch()
+            return image
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "/usr/bin/ditto":
+                cmd[2].mkdir()
+
+        with patch.object(update, "fetch_image", fetch), patch.object(update, "validate_app"), \
+                patch.object(update.subprocess, "run", run), \
+                patch.object(update.shutil, "disk_usage", return_value=MagicMock(free=2**34)):
+            work = update.stage(None, self.release, installed, MagicMock(), MagicMock())
+        self.assertEqual(list(work.iterdir()), [work/update.APP])
+
     def test_wrong_app_or_version(self):
         contents = self.root / "Contents"
         contents.mkdir()
