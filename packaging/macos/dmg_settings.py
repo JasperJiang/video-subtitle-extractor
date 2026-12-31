@@ -7,7 +7,6 @@ window_rect = ((160, 160), (640, 240))
 icon_locations = {"字幕工坊.app": (145, 115), "Applications": (495, 115)}
 icon_size = 108
 text_size = 14
-hide_extensions = ["字幕工坊.app"]
 # 为数万个 Python 依赖文件在 HFS+ 上的分配块与目录开销留空间。
 size = "3500M"
 
