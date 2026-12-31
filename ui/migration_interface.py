@@ -105,6 +105,8 @@ class MigrationInterface(QWidget):
         self._connect()
         self._refresh()
         self._note(self._instructions())
+        if self.queue.items or self.queue.store.revision is None:
+            self._show_queue()
 
     @property
     def job(self):
@@ -975,7 +977,8 @@ class MigrationInterface(QWidget):
         self.manual_option.setToolTip("分步执行需要等队列结束。可选择单项操作追加到队尾。" if self.queue.busy else "")
         self.background_status.setVisible(self.appending and not listing)
         if listing:
-            self.queue.back.setEnabled(not self.queue_job or not self.queue_job.stopping)
+            self.queue.back.setEnabled(self.queue.store.revision is not None and
+                                       (not self.queue_job or not self.queue_job.stopping))
             self.queue.has_draft = draft
             self.queue.refresh()
         op = self.operation
@@ -1174,7 +1177,7 @@ class MigrationInterface(QWidget):
             self._note("当前草稿未加入队列，返回后可继续设置。" if self.queue.has_draft else "")
 
     def show_editor(self):
-        if self.queue_job and self.queue_job.stopping:
+        if self.queue.store.revision is None or (self.queue_job and self.queue_job.stopping):
             return
         self.appending = self.queue_job is not None
         self.preview.hide()
@@ -1291,7 +1294,9 @@ class MigrationInterface(QWidget):
         item = self.queue.next_task(held=self.edit_item)
         if not item:
             self._refresh()
-            if self.queue.isHidden():
+            if not self.queue.retry_storage.isHidden():
+                self._note("队列尚未保存，已暂停启动新任务。")
+            elif self.queue.isHidden():
                 self.background_status.setText(
                     "已轮到当前任务，保存修改或取消编辑后队列将继续。" if self.edit_item else
                     "队列已结束。确认新任务后会自动开始。")
@@ -1301,7 +1306,7 @@ class MigrationInterface(QWidget):
             return
         plan = item.plan
         self._log(f"开始 · {plan.operation.value} · {plan.source or plan.target}")
-        self.queue_job = Job("queue", plan.execute)
+        self.queue_job = Job("queue", partial(self.queue.store.run, item.uid, plan))
         self.queue_job.progress.connect(self._queue_progress)
         self.queue_job.finished.connect(self._queue_complete)
         self._queue_progress(-1, "正在准备任务…")
@@ -1310,6 +1315,8 @@ class MigrationInterface(QWidget):
         self.queue_job.start()
 
     def _queue_complete(self):
+        if not self.queue_job:
+            return
         job, self.queue_job = self.queue_job, None
         job.deleteLater()
         self.preview.hide()
@@ -1476,6 +1483,8 @@ class MigrationInterface(QWidget):
             self._note(status)
 
     def _queue_progress(self, progress, text):
+        if not self.queue_job:
+            return
         status = self._report(progress, text, background=self.queue.isHidden())
         if status:
             self.queue_percent = progress
@@ -1558,6 +1567,11 @@ class MigrationInterface(QWidget):
             job.stop()
         for job in jobs:
             job.wait()
+        # 退出期间事件循环可能已停止，不依赖排队中的 finished 信号。
+        if self.queue_job:
+            job, self.queue_job = self.queue_job, None
+            self.queue.complete(job.result, job.error, True)
+            job.deleteLater()
         for clip in (self.a, self.b):
             clip.player.stop()
             clip.player.setSource(QUrl())

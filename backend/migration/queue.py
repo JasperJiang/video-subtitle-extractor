@@ -45,7 +45,7 @@ class MigrationPlan:
     keep_txt: bool = False
     audio_tracks: tuple[int, int] = (-1, -1)
 
-    def execute(self, report, check):
+    def execute(self, report, check, *, checkpoint=None):
         check()
         extract_only = self.operation == Operation.EXTRACT
         if not extract_only and not self.target:
@@ -57,29 +57,36 @@ class MigrationPlan:
                 raise ValueError(f"找不到输入文件 · {path}")
         with TemporaryDirectory(prefix="vse-task-") as work:
             folder = Path(work)
-            raw = self.subtitle
+            stage, cached, skipped = checkpoint.restore(folder) if checkpoint else (None, None, 0)
+            if cached:
+                report(-1, "已恢复校时字幕，继续导出" if stage == "aligned" else "已恢复提取字幕，继续处理")
+            raw = cached or self.subtitle
             if not raw:
                 ass = self.output.suffix.lower() == ".ass"
                 raw = media.extract(self.source, folder/"original.srt", self.language, self.area,
                                     self.prefer, report, check, preserve_ass=not extract_only or ass, mode=self.mode)
+                if checkpoint:
+                    checkpoint.save("original", raw)
                 check()
-                if extract_only:
-                    if ass and raw.suffix != ".ass":
-                        _, size = media._probe(self.source, check)
-                        write_ass(folder/"original.ass", read_srt(raw), self.style, *size)
-                        raw = folder/"original.ass"
-                    check()
-                    return media.publish(raw, self.output, text=media.text_copy(raw, self.keep_txt)), 0
-            skipped = 0
+            if extract_only:
+                if self.output.suffix.lower() == ".ass" and raw.suffix != ".ass":
+                    _, size = media._probe(self.source, check)
+                    write_ass(folder/"original.ass", read_srt(raw), self.style, *size)
+                    raw = folder/"original.ass"
+                check()
+                return media.publish(raw, self.output, text=media.text_copy(raw, self.keep_txt)), 0
             synced = raw
             if self.operation != Operation.MUX:
-                synced = folder/("aligned"+raw.suffix.lower())
-                if self.audio_sync:
-                    sync_audio(self.source, self.target, raw, synced, self.duration, report, check, self.audio_tracks)
-                else:
-                    report(-1, "正在应用时间轴")
-                    validate(self.points, self.duration)
-                    skipped = align(raw, synced, self.points, self.duration)
+                if stage != "aligned":
+                    synced = folder/("aligned"+raw.suffix.lower())
+                    if self.audio_sync:
+                        sync_audio(self.source, self.target, raw, synced, self.duration, report, check, self.audio_tracks)
+                    else:
+                        report(-1, "正在应用时间轴")
+                        validate(self.points, self.duration)
+                        skipped = align(raw, synced, self.points, self.duration)
+                    if checkpoint:
+                        checkpoint.save("aligned", synced, skipped)
                 check()
                 if self.operation == Operation.SYNC:
                     return media.publish(synced, self.output, text=media.text_copy(synced, self.keep_txt)), skipped

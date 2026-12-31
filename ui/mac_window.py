@@ -97,6 +97,8 @@ class MacWindow(QMainWindow):
             return
         if not page.queue.isHidden():
             page.show_editor()
+            if not page.queue.isHidden():
+                return
         use_b = page.a.isHidden() or (not page.b.isHidden() and
                 (page.a.path or (page.external and not page.audio_sync and not page.b.path)))
         (page.b if use_b else page.a).pick()

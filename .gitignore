@@ -362,6 +362,7 @@ $RECYCLE.BIN/
 /subtitle.ini
 /backend/models/**/*.onnx
 /config/config.json
+/config/migration-queue.sqlite3*
 /.claude/
 /installer_output/
 /entitlements.plist

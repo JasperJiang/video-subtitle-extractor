@@ -1,5 +1,8 @@
 """字幕迁移的有序任务列表。只有等待中的任务会参与下一轮执行。"""
 from dataclasses import replace
+from pathlib import Path
+import sqlite3
+from uuid import uuid4
 from showinfm import show_in_file_manager
 from PySide6.QtCore import Qt, Signal, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -7,6 +10,8 @@ from PySide6.QtWidgets import (QHeaderView, QLabel, QSizePolicy, QTreeWidget, QT
                                QVBoxLayout, QWidget)
 
 from ui.migration_preview import button, row
+from backend.config import config
+from backend.migration.storage import Entry, QueueStore
 
 
 class TaskItem(QTreeWidgetItem):
@@ -15,6 +20,7 @@ class TaskItem(QTreeWidgetItem):
         self.configure(plan)
 
     def configure(self, plan):
+        self.uid = uuid4().hex
         self.plan = plan
         self.result = None
         source = plan.subtitle or plan.source
@@ -23,6 +29,12 @@ class TaskItem(QTreeWidgetItem):
             self.setToolTip(col, str(path or ""))
         self.setText(5, plan.operation.value)
         self.finish("等待中")
+
+    def exported(self, path, detail):
+        self.result = path
+        self.setText(3, path.name)
+        self.setToolTip(3, str(path))
+        self.finish("已完成", detail)
 
     def finish(self, state, detail=""):
         self.state = state
@@ -41,6 +53,8 @@ class MigrationQueue(QWidget):
         super().__init__()
         self.active = None
         self.busy = self.has_draft = False
+        self.store = QueueStore(Path(config.file).with_name("migration-queue.sqlite3"))
+        self.recovered = False
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         self.back = button("＋ 添加任务", self.back_requested.emit)
@@ -82,8 +96,67 @@ class MigrationQueue(QWidget):
         self.open = button("打开目录", self._open)
         root.addLayout(row(self.up, self.down, self.edit, self.apply_area, self.retry, self.remove,
                            None, self.open, self.clear))
-        root.addWidget(QLabel("按列表顺序逐项执行，失败后继续下一项。退出应用后列表清空，已导出的文件会保留。"))
+        self.notice = QLabel()
+        self.notice.setTextFormat(Qt.PlainText)
+        self.notice.setWordWrap(True)
+        self.retry_storage = button("重试保存", self._retry_storage)
+        root.addLayout(row(self.notice, self.retry_storage))
         self.table.currentItemChanged.connect(self._selection)
+        self._restore()
+
+    def _restore(self):
+        try:
+            tasks = []
+            for entry in self.store.load():
+                item = TaskItem(entry.plan)
+                item.uid = entry.uid
+                if entry.result:
+                    item.exported(entry.result, entry.detail)
+                else:
+                    item.finish(entry.state, entry.detail)
+                tasks.append(item)
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError) as error:
+            self.store.revision = None
+            self.notice.setText(f"无法读取本地队列，已保留原文件。{error}")
+            self.retry_storage.setText("重新读取")
+            self.retry_storage.show()
+        else:
+            self.table.addTopLevelItems(tasks)
+            self.back.setEnabled(True)
+            pending = next((t for t in tasks if t.state == "等待中"), None)
+            self.recovered = pending is not None
+            if tasks:
+                self.table.setCurrentItem(pending or tasks[-1])
+            self._saved()
+        self.refresh()
+
+    def _saved(self):
+        self.retry_storage.hide()
+        self.notice.setText("队列已保存在本机。点击「继续队列」按顺序执行等待项，已完成项不会重复运行。"
+                            if self.recovered else
+                            "队列自动保存在本机。移除任务只清理记录和临时字幕，保留源文件和导出结果。")
+
+    def _retry_storage(self):
+        if self.store.revision is None:
+            self._restore()
+        else:
+            self._persist()
+
+    def _persist(self):
+        try:
+            self.store.save([Entry(t.uid, t.plan, t.state, t.detail, t.result) for t in self.items])
+        except (OSError, sqlite3.Error, ValueError, TypeError) as error:
+            self.notice.setText(f"队列更改尚未保存，请先不要退出。{error}")
+            self.retry_storage.setText("重试保存")
+            self.retry_storage.show()
+            return False
+        self._saved()
+        return True
+
+    def _changed(self):
+        if not any(t.state == "等待中" for t in self.items):
+            self.recovered = False
+        self._persist()
         self.refresh()
 
     @property
@@ -98,7 +171,7 @@ class MigrationQueue(QWidget):
         tasks = [TaskItem(plan) for plan in plans]
         self.table.addTopLevelItems(tasks)
         self.table.setCurrentItem(tasks[0])
-        self.refresh()
+        self._changed()
 
     def save(self, plan, item=None):
         if item is None:
@@ -108,7 +181,7 @@ class MigrationQueue(QWidget):
             item.configure(plan)
         self.table.setCurrentItem(item)
         self.table.scrollToItem(item)
-        self.refresh()
+        self._changed()
 
     def _move_target(self, step):
         item = self.current
@@ -134,7 +207,7 @@ class MigrationQueue(QWidget):
         self.table.insertTopLevelItem(high, former)
         self.table.setCurrentItem(item)
         self.table.scrollToItem(item)
-        self.refresh()
+        self._changed()
 
     def _can_change(self, item):
         return (item is not None and item is not self.active
@@ -148,14 +221,14 @@ class MigrationQueue(QWidget):
         if not self._can_change(item):
             return
         self.table.takeTopLevelItem(self.table.indexOfTopLevelItem(item))
-        self.refresh()
+        self._changed()
         self.task_removed.emit()
 
     def _clear_done(self):
         for item in reversed(self.items):
             if item.result:
                 self.table.takeTopLevelItem(self.table.indexOfTopLevelItem(item))
-        self.refresh()
+        self._changed()
 
     def context_menu(self, pos):
         item = self.table.itemAt(pos)
@@ -187,13 +260,17 @@ class MigrationQueue(QWidget):
         count = 0
         for item in self.items:
             if item is not self.current and item.state == "等待中" and item.plan.area:
-                item.plan = replace(item.plan, area=selected.area, area_index=selected.area_index, prefer=False)
+                item.configure(replace(item.plan, area=selected.area, area_index=selected.area_index, prefer=False))
                 count += 1
+        self._changed()
         self.detail.setText(f"已将选区应用到其他 {count} 项，将使用 OCR 识别。")
 
     def _retry(self):
-        self.current.configure(self.current.plan)
-        self.refresh()
+        if self.current.result:
+            self.current.configure(self.current.plan)
+        else:
+            self.current.finish("等待中")
+        self._changed()
 
     def _open(self):
         path = self.current.result or self.current.plan.output
@@ -208,6 +285,7 @@ class MigrationQueue(QWidget):
         done = sum(bool(t.result) for t in tasks)
         self.summary.setText(f"共 {len(tasks)} 项　等待 {pending}　完成 {done}　失败 {failed}")
         self.start.setEnabled(not self.busy and pending > 0)
+        self.start.setText("继续队列" if self.recovered and pending else "开始队列")
         self.back.setText("返回当前任务" if self.has_draft else "＋ 添加任务")
         self.back.setToolTip("可继续配置新任务，确认后自动排到队尾。" if self.busy else "")
         self.clear.setEnabled(not self.busy and done > 0)
@@ -243,7 +321,14 @@ class MigrationQueue(QWidget):
         # 轮到正在修改的任务时保留原位，后续任务也不能越过它。
         self.active = None if first is held else first
         if self.active:
+            previous = first.detail
             self.active.finish("执行中")
+            self.recovered = False
+            if not self._persist():
+                first.finish("等待中", previous)
+                self.active = None
+                self.refresh()
+                return None
             if not self.busy or not self.current or self.current.state != "等待中":
                 self.table.setCurrentItem(self.active)
                 self.table.scrollToItem(self.active)
@@ -253,12 +338,11 @@ class MigrationQueue(QWidget):
     def complete(self, result, error, stopped):
         item, self.active = self.active, None
         if result:
-            item.result, skipped = result
-            item.setText(3, item.result.name)
-            item.setToolTip(3, str(item.result))
-            item.finish("已完成", f"已跳过 {skipped} 条字幕。" if skipped else "已导出。")
+            path, skipped = result
+            item.exported(path, f"已跳过 {skipped} 条字幕。" if skipped else "已导出。")
         elif stopped:
-            item.finish("等待中", "已停止。再次开始队列将从本项重新执行。")
+            item.finish("等待中", "已停止。继续时会检查可复用的字幕。")
+            self.recovered = True
         else:
             item.finish("失败", error)
-        self.refresh()
+        self._changed()

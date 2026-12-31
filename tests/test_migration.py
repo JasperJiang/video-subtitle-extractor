@@ -634,6 +634,188 @@ class MigrationUiTest(unittest.TestCase):
         self.assertFalse(w.queue.isHidden(), w.note.text())
         return w.queue.current
 
+    def reopen(self):
+        from ui.migration_interface import MigrationInterface
+        self.w.shutdown()
+        self.w = MigrationInterface()
+        self.addCleanup(self.w.deleteLater)
+        self.addCleanup(self.w.shutdown)
+        return self.w
+
+    def test_saved_queue_edit_reorder_and_remove(self):
+        w, q = self.w, self.w.queue
+        w.styles.background.setChecked(True)
+        first = self.queue_srt("第一项", .34, self.make_ass())
+        second = self.queue_srt("第二项")
+        q.up.click()
+        q.edit.click()
+        self.wait(lambda: w.b.duration and not w.restoring)
+        w.basename.setText("改名")
+        w.enqueue.click()
+        self.queue_srt("移除")
+        q.remove.click()
+        expected = [second.plan, first.plan]
+        w = self.reopen()
+        q = w.queue
+        self.assertFalse(q.isHidden())
+        self.assertIsNone(w.job)
+        self.assertEqual([t.plan for t in q.items], expected)
+        self.assertEqual(q.start.text(), "继续队列")
+        self.assertEqual(q.current.plan.basename, "改名")
+        q.edit.click()
+        self.wait(lambda: w.b.duration and not w.restoring)
+        w.basename.setText("未保存的修改")
+        w = self.reopen()
+        self.assertEqual([t.plan for t in w.queue.items], expected)
+        w.queue.remove.click()
+        w.queue.remove.click()
+        self.assertFalse(self.reopen().queue.items)
+        self.assertTrue(self.b.exists() and self.srt.exists())
+
+    def test_saved_queue_shutdown_and_resume_only_pending(self):
+        w, q = self.w, self.w.queue
+        first = self.queue_srt("已导出")
+        q.start.click()
+        self.wait(lambda: not w.job)
+        old = first.result
+        self.queue_srt("中断")
+        self.queue_srt("待执行")
+        release, runs = self.hold_first_export()
+        self.assertEqual(runs, ["中断.mp4"])
+        w = self.reopen()
+        release.set()
+        self.assertEqual([t.state for t in w.queue.items], ["已完成", "等待中", "等待中"])
+        self.assertIsNone(w.job)
+        self.assertEqual(w.queue.items[0].result, old)
+        w.queue.start.click()
+        self.wait(lambda: not w.job)
+        self.assertEqual(runs, ["中断.mp4", "中断.mp4", "待执行.mp4"])
+        w = self.reopen()
+        self.assertTrue(all(t.result.is_file() for t in w.queue.items))
+        self.assertFalse(w.queue.start.isEnabled())
+        w.queue.clear.click()
+        self.assertFalse(self.reopen().queue.items)
+        self.assertTrue(old.exists())
+
+    def test_crash_after_alignment_and_after_export(self):
+        import os
+        import sys
+        w, q = self.w, self.w.queue
+        w.a.selected.emit(self.a)
+        w.b.selected.emit(self.b)
+        self.wait(lambda: w.a.duration and w.b.duration)
+        w.prefer.setChecked(True)
+        w.keep.setChecked(True)
+        w._browse(1000)
+        w._scrub_b(1250)
+        w.ratings[0].click()
+        w.enqueue.click()
+        task = q.next_task()
+        self.assertEqual(task.state, "执行中")
+        # 独立进程在封装前强制退出，再次运行时在发布结果后、界面收到信号前退出。
+        worker = """
+import os, sys
+from pathlib import Path
+from backend.migration import media, queue
+from backend.migration.storage import QueueStore
+store = QueueStore(Path(sys.argv[1]))
+entry, = store.load()
+if sys.argv[2] == 'before':
+    media.mux = lambda *a, **k: os._exit(71)
+else:
+    queue.align = media.extract = lambda *a, **k: os._exit(72)
+store.run(entry.uid, entry.plan, lambda *a: None, lambda: None)
+os._exit(73)
+"""
+        def crash(phase):
+            return subprocess.run([sys.executable, "-c", worker, q.store.path, phase], timeout=60,
+                                  env=dict(os.environ, TMPDIR=str(self.folder))).returncode
+
+        self.assertEqual(crash("before"), 71)
+        w = self.reopen()
+        self.assertIsNone(w.job)
+        self.assertIn("中断", w.queue.current.detail)
+        self.assertIn("已保存时间轴同步结果", w.queue.current.detail)
+        self.assertEqual(w.queue.current.plan, task.plan)
+        self.assertFalse(task.plan.output.exists())
+        w.queue.next_task()
+        self.assertEqual(crash("after"), 73)
+        w = self.reopen()
+        self.assertEqual(w.queue.current.state, "已完成")
+        self.assertFalse(w.queue.start.isEnabled())
+        result = w.queue.current.result
+        self.assertTrue(result.exists())
+        self.assertEqual(read_srt(result.with_suffix(".srt"))[0].start.ordinal, 550)
+
+    def test_checkpoint_reuses_extraction_and_clears_after_success(self):
+        import sqlite3
+        from contextlib import closing
+        w = self.w
+        w.a.selected.emit(self.a)
+        w.b.selected.emit(self.b)
+        self.wait(lambda: w.a.duration and w.b.duration)
+        w.prefer.setChecked(True)
+        w.ratings[0].click()
+        w.enqueue.click()
+        with patch("backend.migration.queue.align", side_effect=ValueError("校时中断")):
+            w.queue.start.click()
+            self.wait(lambda: not w.job)
+        self.assertEqual(w.queue.current.state, "失败")
+        w.queue.retry.click()
+        w = self.reopen()
+        self.assertIn("已保存字幕提取结果", w.queue.current.detail)
+        with patch.object(media, "extract", side_effect=AssertionError("不应重复提取")):
+            w.queue.start.click()
+            self.wait(lambda: not w.job)
+        self.assertEqual(w.queue.current.state, "已完成", w.queue.current.detail)
+        with closing(sqlite3.connect(w.queue.store.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM progress").fetchone(), (0,))
+
+    def test_unreadable_queue_is_not_overwritten(self):
+        task = self.queue_srt("保留")
+        path = self.w.queue.store.path
+        original = path.read_bytes()
+        path.write_bytes(b"invalid database")
+        w = self.reopen()
+        self.assertFalse(w.queue.isHidden())
+        self.assertFalse(w.queue.back.isEnabled())
+        self.assertIn("无法读取", w.queue.notice.text())
+        self.assertEqual(path.read_bytes(), b"invalid database")
+        path.write_bytes(original)
+        w.queue.retry_storage.click()
+        self.assertEqual(w.queue.current.plan, task.plan)
+        self.assertTrue(w.queue.back.isEnabled())
+
+    def test_checkpoint_invalidated_when_input_changes(self):
+        w, q = self.w, self.w.queue
+        w.keep.setChecked(True)
+        self.queue_srt("替换输入", .1)
+        with patch.object(media, "mux", side_effect=ValueError("目标盘不可用")):
+            q.start.click()
+            self.wait(lambda: not w.job)
+        w = self.reopen()
+        self.assertEqual(w.queue.current.state, "失败")
+        self.assertIn("目标盘不可用", w.queue.current.detail)
+        self.srt.write_text(self.srt.read_text().replace("测试字幕", "换过的字幕内容"))
+        w.queue.retry.click()
+        w.queue.start.click()
+        self.wait(lambda: not w.job)
+        self.assertEqual(read_srt(w.queue.current.result.with_suffix(".srt"))[0].text, "换过的字幕内容")
+
+    def test_queue_io_error_blocks_start_and_allows_retry(self):
+        w, q = self.w, self.w.queue
+        task = self.queue_srt("暂时无法保存")
+        with patch.object(q.store, "save", side_effect=OSError("空间不足")):
+            q.start.click()
+            self.assertIsNone(w.job)
+            self.assertIsNone(q.active)
+            self.assertEqual(task.state, "等待中")
+            self.assertFalse(q.retry_storage.isHidden())
+            self.assertIn("空间不足", q.notice.text())
+        q.retry_storage.click()
+        self.assertTrue(q.retry_storage.isHidden())
+        self.assertEqual(self.reopen().queue.current.plan, task.plan)
+
     def test_primary_action_runs_all_pending_in_order(self):
         w, q = self.w, self.w.queue
         self.assertTrue(w.queue_by_default)
@@ -843,13 +1025,13 @@ class MigrationUiTest(unittest.TestCase):
         runs = []
         execute = MigrationPlan.execute
 
-        def gated(plan, report, check):
+        def gated(plan, report, check, **kwargs):
             runs.append(plan.output.name)
             if len(runs) == 1:
                 report(24, "测试进度")
                 while not ready.wait(.01):
                     check()
-            return execute(plan, report, check)
+            return execute(plan, report, check, **kwargs)
 
         self.enterContext(patch.object(MigrationPlan, "execute", gated))
         self.w.queue.start.click()
@@ -1165,7 +1347,7 @@ class MigrationUiTest(unittest.TestCase):
         w.enqueue.click()
         second = self.queue_srt("任务二")
 
-        def wait_for_cancel(report, check):
+        def wait_for_cancel(report, check, **kwargs):
             while True:
                 check()
                 time.sleep(.01)
