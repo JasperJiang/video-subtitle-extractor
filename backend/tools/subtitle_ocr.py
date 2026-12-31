@@ -137,7 +137,9 @@ def ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, option
     from backend.config import config
     config.language.value = options.REC_CHAR_TYPE
     config.mode.value = options.MODE
-    text_recogniser = OcrRecogniser()
+    profile = getattr(options, "PROFILE", None)
+    text_recogniser = OcrRecogniser(area=sub_area if profile else None,
+                                    cpu_threads=profile.ocr if profile else None)
     text_recogniser.hardware_accelerator = options.HARDWARD_ACCELERATOR
     # 丢失字幕的存储路径
     ocr_loss_debug_path = os.path.join(os.path.abspath(os.path.splitext(video_path)[0]), 'loss')
@@ -181,14 +183,14 @@ def ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, option
                 raw_subtitle_file.write(line)
 
 
-def ocr_task_producer(ocr_queue, task_queue, progress_queue, video_path, raw_subtitle_path):
+def ocr_task_producer(ocr_queue, task_queue, progress_queue, video_path, use_selection):
     """
     生产者：负责生产用于OCR识别的数据，将需要进行ocr识别的数据加入ocr_queue中
     :param ocr_queue (current_frame_no当前帧帧号, frame 视频帧, dt_box检测框, rec_res识别结果)
     :param task_queue (total_frame_count总帧数, current_frame_no当前帧帧号, dt_box检测框, rec_res识别结果, subtitle_area字幕区域)
     :param progress_queue
     :param video_path
-    :param raw_subtitle_path
+    :param use_selection: 由识别器按原视频坐标裁剪选区
     """
     cap = cv2.VideoCapture(video_path)
     tbar = None
@@ -221,7 +223,7 @@ def ocr_task_producer(ocr_queue, task_queue, progress_queue, video_path, raw_sub
             if ret:
                 frame_count += 1
                 # 根据默认字幕位置，则对视频帧进行裁剪，裁剪后处理
-                if default_subtitle_area is not None:
+                if not use_selection and default_subtitle_area is not None:
                     frame = frame_preprocess(default_subtitle_area, frame)
                 # print(f"current_frame_no: {current_frame_no}")
                 ocr_queue.put((current_frame_no, frame, dt_box, rec_res))
@@ -244,11 +246,12 @@ def subtitle_extract_handler(task_queue, progress_queue, video_path, raw_subtitl
     # 删除缓存
     if os.path.exists(raw_subtitle_path):
         os.remove(raw_subtitle_path)
-    # 创建一个OCR队列，大小建议值8-20
-    ocr_queue = queue.Queue(20)
+    # 预览和诊断仍使用完整帧。限制预读，避免后台积压大量 4K 帧。
+    profile = getattr(options, "PROFILE", None)
+    ocr_queue = queue.Queue(profile.ocr + 1 if profile and profile.ocr else 20)
     # 创建一个OCR事件生产者线程
     ocr_event_producer_thread = Thread(target=ocr_task_producer,
-                                       args=(ocr_queue, task_queue, progress_queue, video_path, raw_subtitle_path,),
+                                       args=(ocr_queue, task_queue, progress_queue, video_path, bool(profile and sub_area)),
                                        daemon=True)
     # 创建一个OCR事件消费者提取线程
     ocr_event_consumer_thread = Thread(target=ocr_task_consumer,

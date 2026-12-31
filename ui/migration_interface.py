@@ -1,6 +1,8 @@
 """Mac 字幕迁移。默认手动对照画面，按需自动匹配。"""
 from bisect import bisect_right
+from contextlib import ExitStack
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -17,8 +19,10 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QCheckBox, QCo
 from backend.config import config, tr
 from backend.migration import media
 from backend.migration.ass import AssDocument
+from backend.migration.bilingual import Bilingual, DEFAULT_AREA, MODES
 from backend.migration.matching import scan
 from backend.migration.queue import MigrationPlan, Operation
+from backend.migration.style import SubtitleStyle
 from backend.migration.timeline import Point, Status, align, mapped_position, mapped_time, read_subtitle, validate
 from ui.import_directory import import_directory, remember_import
 from ui.migration_preview import Clip, SeekSteps, Timeline, stamp, button, row
@@ -58,8 +62,12 @@ class Job(QThread):
             self.error = str(exc) or type(exc).__name__
 
 
-def prepare_subtitle(source, raw, target, language, area, prefer, report, check, *, mode, txt):
-    raw = media.extract(source, raw, language, area, prefer, report, check, preserve_ass=True, mode=mode)
+def prepare_subtitle(source, raw, target, language, area, prefer, report, check, *, mode, txt,
+                     bilingual=None, style=None):
+    if bilingual:
+        raw = bilingual.extract(source, raw.with_suffix(".ass"), area, language, style, mode, report, check)
+    else:
+        raw = media.extract(source, raw, language, area, prefer, report, check, preserve_ass=True, mode=mode)
     check()
     return media.publish(raw, target.with_suffix(raw.suffix), text=media.text_copy(raw, txt)) if target else raw
 
@@ -77,6 +85,9 @@ def combo(items):
     box = QComboBox()
     box.addItems(items)
     return box
+
+
+DEFAULT_CUSTOM_AREA = (.72, .94, .1, .9)
 
 
 class MigrationInterface(QWidget):
@@ -102,6 +113,7 @@ class MigrationInterface(QWidget):
         self.clock = QTimer(self, interval=50)
         self.clock.timeout.connect(self._tick)
         self._build()
+        self._reset_task_options()
         self._connect()
         self._refresh()
         self._note(self._instructions())
@@ -142,6 +154,9 @@ class MigrationInterface(QWidget):
 
     def _mode_changed(self):
         self._pause()
+        if self.operation == Operation.EXTRACT and self.band_output.currentData() == "tracks":
+            self.band_output.setCurrentIndex(0)
+        self.cue_path = None
         self.result = None
         self._refresh()
         self._note(self._instructions())
@@ -154,7 +169,7 @@ class MigrationInterface(QWidget):
         return {
             Operation.AUTO: "选择 A 和 B 手动匹配画面，确认后依次提取、校时并封装。已有 SRT / ASS 可直接导入。",
             Operation.MANUAL: "按需选择下方的单独步骤。只放 A 可提取，只放 B 和字幕可封装。",
-            Operation.EXTRACT: "在 A 画面拖动绿色提取框，调整边角或在框外重新画框。可导出 SRT 或 ASS。",
+            Operation.EXTRACT: "选择视频 A 即可提取 SRT 或 ASS。字幕位置特殊时可调整绿色框。",
             Operation.SYNC: "导入 SRT / ASS 和 B，可整体偏移；加上 A 可对照画面校时。只导出同步字幕。",
             Operation.MUX: "选择 B 和已对齐的 SRT / ASS，沿用原时间码直接封装。",
             Operation.SYNC_MUX: "导入 SRT / ASS 和 B，按偏移或 A、B 匹配点校时，再自动封装。",
@@ -233,7 +248,6 @@ class MigrationInterface(QWidget):
         self._step_labels()
         self.audio = combo(["静音", "听 A", "听 B"])
         self.captions = QCheckBox("预览字幕")
-        self.captions.setChecked(True)
         self.offset = QDoubleSpinBox()
         self.offset.setRange(-99999, 99999)
         self.offset.setDecimals(3)
@@ -292,39 +306,56 @@ class MigrationInterface(QWidget):
         self.language = QComboBox()
         for code, name in tr["Language"].items():
             self.language.addItem(name, code)
-        self.language.setCurrentIndex(max(0, self.language.findData(config.language.value)))
         self.area = QComboBox()
         self.area.setAccessibleName("字幕提取区域")
         self.area.setToolTip("直接拖动 A 画面上的绿色提取框，或在此选择预设区域")
         self.area.addItem("底部 30%", (.7, 1., 0., 1.))
         self.area.addItem("顶部 30%", (0., .3, 0., 1.))
         self.area.addItem("全画面", (0., 1., 0., 1.))
-        self.area.addItem("自定义选区", (.72, .94, .1, .9))
+        self.area.addItem("自定义选区", DEFAULT_CUSTOM_AREA)
         self.custom_area = self.area.count()-1
         self.area.addItem("未选区 · 拖动画框", ())
         self.erase = button("清除选框", self._clear_region)
         self.ocr_mode = QComboBox()
         for code in config.mode.validator.options:
             self.ocr_mode.addItem("OCR · "+tr["Mode"][code], code)
-        self.ocr_mode.setCurrentIndex(self.ocr_mode.findData(config.mode.value))
         self.txt = QCheckBox("另存 TXT")
-        self.txt.setChecked(config.generateTxt.value)
         self.prefer = QCheckBox("优先内封文本字幕")
-        self.prefer.setChecked(True)
         self.default = QCheckBox("默认显示")
-        self.default.setChecked(True)
         self.keep = QCheckBox("另存 SRT")
-        self.keep.setChecked(False)
-        self._restore_region()
         self.style_toggle = button("字幕样式 ▸", self._toggle_style)
         self.style_toggle.setCheckable(True)
         self.styles = SubtitleStylePanel()
         self.styles.hide()
-        self.b.picture.subtitle_style = self.styles.value
+        self.bilingual = QCheckBox("双语字幕")
+        self.bilingual.setToolTip("自动区分上下两种语言，支持每种语言多行，无需分别画框。")
+        self.edit_band = combo(["上方样式", "下方样式"])
+        self.edit_band.setAccessibleName("当前编辑的字幕样式")
+        self.band_output = QComboBox()
+        for key, label in MODES.items():
+            self.band_output.addItem(label, key)
+        self.lower_language = QComboBox()
+        for code, name in tr["Language"].items():
+            self.lower_language.addItem(name, code)
+        self.dual_options = QWidget()
+        band_row = row(QLabel("输出"), self.band_output, self.edit_band,
+                       QLabel("自动分组 · 上下两种语言都可以有多行。"), None)
+        band_row.setContentsMargins(0, 0, 0, 0)
+        self.dual_options.setLayout(band_row)
+        self.lower_label = QLabel("下方语言")
+        self.lower_styles = SubtitleStylePanel()
+        self.lower_styles.keep_ass.toggled.connect(self.styles.keep_ass.setChecked)
+        self.styles.keep_ass.toggled.connect(self.lower_styles.keep_ass.setChecked)
+        self.band_hint = QLabel()
+        self.band_hint.setWordWrap(True)
         self.language_label = QLabel("字幕语言")
-        opts.addLayout(row(self.language_label, self.language, self.ocr_mode, self.area,
+        opts.addLayout(row(self.bilingual, self.language_label, self.language, self.lower_label,
+                           self.lower_language, self.ocr_mode, self.area,
                            self.erase, self.prefer, None, self.style_toggle))
+        opts.addWidget(self.dual_options)
+        opts.addWidget(self.band_hint)
         opts.addWidget(self.styles)
+        opts.addWidget(self.lower_styles)
         self.ass_note = QLabel()
         self.ass_note.setWordWrap(True)
         opts.addWidget(self.ass_note)
@@ -396,6 +427,11 @@ class MigrationInterface(QWidget):
         self.a.player.positionChanged.connect(self._show_cue)
         self.captions.toggled.connect(self._show_cue)
         self.styles.changed.connect(self._change_style)
+        self.lower_styles.changed.connect(self._change_style)
+        self.bilingual.toggled.connect(self._invalidate_raw)
+        self.band_output.currentIndexChanged.connect(self._band_output_changed)
+        self.edit_band.currentIndexChanged.connect(self._refresh)
+        self.lower_language.currentIndexChanged.connect(self._invalidate_raw)
         self.offset.valueChanged.connect(self._adjust)
         self.audio.currentIndexChanged.connect(self._audio)
         self.cut.clicked.connect(self._cut)
@@ -404,7 +440,7 @@ class MigrationInterface(QWidget):
         self.extract_format.currentIndexChanged.connect(self._refresh)
         self.language.currentIndexChanged.connect(self._invalidate_raw)
         self.area.currentIndexChanged.connect(self._invalidate_raw)
-        self.area.activated.connect(self._remember_region)
+        self.area.activated.connect(self._area_selected)
         self.ocr_mode.currentIndexChanged.connect(self._invalidate_raw)
         config.saveDirectory.valueChanged.connect(self._refresh)
         config.queueByDefault.valueChanged.connect(self._refresh)
@@ -448,7 +484,10 @@ class MigrationInterface(QWidget):
     def _batch_files(self, paths):
         if self.editor_job or self.edit_item:
             return
-        if not self._region() and not self.prefer.isChecked():
+        if self._band_problem():
+            self._note(self._band_problem())
+            return
+        if not self._band_settings() and not self._region() and not self.prefer.isChecked():
             self._note("请先在 A 画面选取字幕位置。")
             return
         files = list(dict.fromkeys(p for p in paths if p.is_file() and p.suffix.lower() not in (".srt", ".ass")))
@@ -626,7 +665,7 @@ class MigrationInterface(QWidget):
             self.cue_path = path
             try:
                 if path and path.suffix.lower() == ".ass":
-                    self.cues = AssDocument(path).text_cues()
+                    self.cues = AssDocument(path).text_cues(regions=bool(self._band_settings()))
                 else:
                     self.cues = read_subtitle(path) if path else []
             except (ValueError, OSError) as exc:
@@ -638,11 +677,11 @@ class MigrationInterface(QWidget):
     def _toggle_style(self):
         expanded = self.style_toggle.isChecked()
         self.style_toggle.setText("字幕样式 ▾" if expanded else "字幕样式 ▸")
-        self.styles.setVisible(expanded)
-        self._show_cue()
+        self._refresh()
 
     def _change_style(self, value):
-        self.b.picture.subtitle_style = value
+        self.b.picture.subtitle_style = self.styles.value
+        self._update_block_styles()
         self.b.picture.update()
         self.result = None
         if self.synced:
@@ -650,6 +689,7 @@ class MigrationInterface(QWidget):
 
     def _show_cue(self):
         text = ""
+        blocks = None
         if self.cues and self.captions.isChecked() and self.b.path:
             pos = self.b.player.position()
             if self.operation != Operation.MUX and self.cue_path != self.synced:
@@ -660,10 +700,14 @@ class MigrationInterface(QWidget):
             i = bisect_right(self.cues, pos, key=lambda sub: sub.start.ordinal)-1
             if i >= 0 and pos < self.cues[i].end.ordinal:
                 text = self.cues[i].text_without_tags
-        sample = (not self.styles.isHidden() and self.ass_note.isHidden() and not self.playing
+                blocks = getattr(self.cues[i], "blocks", None)
+        sample = (self.style_toggle.isChecked() and not self.style_toggle.isHidden()
+                  and self.ass_note.isHidden() and not self.playing
                   and (not self.cues or self.captions.isChecked()))
-        if text != self.b.picture.subtitle or sample != self.b.picture.show_sample:
+        if (text != self.b.picture.subtitle or sample != self.b.picture.show_sample
+                or blocks != self.b.picture.blocks):
             self.b.picture.show_sample = sample
+            self.b.picture.blocks = blocks
             self.b.picture.subtitle = text
             self.b.picture.update()
 
@@ -961,6 +1005,39 @@ class MigrationInterface(QWidget):
                 return str(exc)
         return ""
 
+    def _band_output_changed(self):
+        mode = self.band_output.currentData()
+        if mode in ("upper", "lower"):
+            self.edit_band.setCurrentIndex(int(mode == "lower"))
+        self._invalidate_raw()
+
+    def _band_settings(self):
+        if (not self.bilingual.isChecked()
+                or self.operation not in (Operation.AUTO, Operation.MANUAL, Operation.EXTRACT)
+                or (self.external and self.operation != Operation.EXTRACT)):
+            return None
+        return Bilingual(self.band_output.currentData(),
+                         self.lower_language.currentData(), self.lower_styles.value)
+
+    def _band_problem(self):
+        settings = self._band_settings()
+        if settings:
+            try:
+                settings.validate(self.dual_area)
+            except ValueError as exc:
+                return str(exc)
+        return ""
+
+    def _update_block_styles(self):
+        settings = self._band_settings()
+        styles = None
+        if settings:
+            styles = (self.styles.value if settings.mode != "lower" else None,
+                      settings.lower_style if settings.mode != "upper" else None)
+        if self.b.picture.block_styles != styles:
+            self.b.picture.block_styles = styles
+            self.b.picture.update()
+
     def _refresh(self):
         busy = self.editor_job is not None
         listing = not self.queue.isHidden()
@@ -1006,20 +1083,44 @@ class MigrationInterface(QWidget):
         self.language_label.setVisible(op != Operation.SYNC)
         self.language.setVisible(op != Operation.SYNC)
         self.styles.keep_ass.setVisible(exporting)
+        self.lower_styles.keep_ass.setVisible(exporting)
         show_area = op in (Operation.AUTO, Operation.MANUAL, Operation.EXTRACT)
-        for ctrl in (self.prefer, self.area, self.ocr_mode, self.erase):
-            ctrl.setVisible(show_area)
+        self.ocr_mode.setVisible(show_area)
         editable = show_area and (extracting or not self.external)
+        bands = self._band_settings()
+        lower = bool(bands and self.edit_band.currentIndex())
+        self.bilingual.setVisible(editable)
+        self.dual_options.setVisible(bool(bands))
+        self.lower_label.setVisible(bool(bands))
+        self.lower_language.setVisible(bool(bands))
+        self.language_label.setText("上方语言" if bands else "字幕语言")
+        self.band_output.model().item(self.band_output.findData("tracks")).setEnabled(not extracting)
+        self.area.setVisible(show_area and not bands)
+        self.prefer.setVisible(show_area and not bands)
+        self._update_block_styles()
         self.a.zoom.setVisible(bool(editable and self.a.duration))
-        self.erase.setEnabled(bool(editable and self._region()))
+        region = self._region()
+        self.erase.setText("恢复默认范围" if bands else "清除选框")
+        self.erase.setVisible(show_area and (not bands or region != DEFAULT_AREA))
+        self.erase.setEnabled(bool(editable and region))
         self.ocr_mode.setEnabled(editable)
-        self.a.picture.box.set_region(self._region() if editable and self.a.duration else None)
+        self.a.picture.box.set_region(region if editable and self.a.duration else None)
         styled = exporting or (extracting and self.extract_format.currentIndex() == 1)
+        self.edit_band.setVisible(bool(bands and bands.mode in ("both", "tracks") and styled and self.style_toggle.isChecked()))
         self.style_toggle.setVisible(styled)
-        self.styles.setVisible(styled and self.style_toggle.isChecked())
+        self.styles.setVisible(styled and self.style_toggle.isChecked() and not lower)
+        self.lower_styles.setVisible(styled and self.style_toggle.isChecked() and lower)
         manual = op == Operation.MANUAL
         points, p = self.rail.points, self.point
-        problem = self._block()
+        band_problem = self._band_problem()
+        problem = band_problem or self._block()
+        self.band_hint.setVisible(bool(bands))
+        if bands:
+            note = "播放器可切换两条字幕轨。勾选「默认显示」时优先显示上方语言。" if bands.mode == "tracks" else (
+                "双语按原上下顺序显示。选择 ASS 或 MKV 可保留两套样式。" if bands.mode == "both" else
+                "自动分组后仅保留所选语言和原有换行。")
+            self.band_hint.setText(band_problem or note)
+            self.band_hint.setStyleSheet("color:#d9534f" if band_problem else "")
         self._load_cues()
         for widget in (self.mode, self.a, self.b, self.settings, self.srt_btn,
                        self.clear_srt, self.panel, self.edit):
@@ -1085,7 +1186,11 @@ class MigrationInterface(QWidget):
             stem += "_同步" if op == Operation.SYNC else "-C"
         self.basename.setPlaceholderText(stem)
         self.styles.set_format(self._filename().rsplit(".", 1)[-1].lower())
-        ass_input = bool(self.raw and self.raw.suffix.lower() == ".ass" and not extracting)
+        self.lower_styles.set_format(self._filename().rsplit(".", 1)[-1].lower())
+        if bands and bands.mode == "both" and exporting and not self._filename().lower().endswith(".mkv"):
+            for panel in (self.styles, self.lower_styles):
+                panel.hint.setText("当前视频格式会合并为多行纯文本。要保留两区样式，请选择 MKV 或勾选「另存 ASS」。")
+        ass_input = bool(self.raw and self.raw.suffix.lower() == ".ass" and not extracting and not bands)
         self.styles.use_source_style(ass_input)
         self.ass_note.setVisible(ass_input)
         if ass_input:
@@ -1135,7 +1240,7 @@ class MigrationInterface(QWidget):
             label = ("确认并" if editing else "") + {
                 Operation.EXTRACT: "提取字幕", Operation.SYNC: "同步时间轴",
                 Operation.MUX: "直接封装", Operation.SYNC_MUX: "同步后封装"}[op]
-        if editable and not self._region() and not self.prefer.isChecked():
+        if band_problem or (editable and not bands and not self._region() and not self.prefer.isChecked()):
             can_run = False
             self.steps[0].setEnabled(False)
         if not self.audio_sync and any(c.duration and not c.player.hasVideo()
@@ -1182,13 +1287,44 @@ class MigrationInterface(QWidget):
         self.appending = self.queue_job is not None
         self.preview.hide()
         self._toggle_log()
-        if not self.queue.has_draft and not self.edit_item and self.operation == Operation.MANUAL:
-            self.mode.setCurrentIndex(0)
+        if not self.queue.has_draft and not self.edit_item:
+            self._reset_task_options()
         self.queue.hide()
         self.editor.show()
         self._queue_status()
         self._refresh()
         self._note(self._block() or self._instructions())
+
+    def _reset_task_options(self):
+        """新任务只读取应用设置，导入目录和预览步长独立保留。"""
+        self.folder = None
+        self.dual_area = DEFAULT_AREA
+        # 避免重置到一半时触发模式切换、预览和校验。
+        with ExitStack() as stack:
+            for control in (self.mode, self.method, self.extract_format, self.format, self.area,
+                            self.language, self.ocr_mode, self.prefer, self.bilingual, self.band_output,
+                            self.lower_language, self.edit_band, self.styles, self.lower_styles):
+                stack.enter_context(QSignalBlocker(control))
+            for combo_box in (self.mode, self.method, self.extract_format, self.format, self.area,
+                              self.band_output, self.edit_band):
+                combo_box.setCurrentIndex(0)
+            self.area.setItemData(self.custom_area, DEFAULT_CUSTOM_AREA)
+            self.language.setCurrentIndex(max(0, self.language.findData(config.language.value)))
+            self.ocr_mode.setCurrentIndex(self.ocr_mode.findData(config.mode.value))
+            self.lower_language.setCurrentIndex(self.lower_language.findData("japan"))
+            self.bilingual.setChecked(False)
+            self.prefer.setChecked(True)
+            self.default.setChecked(True)
+            self.keep.setChecked(False)
+            self.txt.setChecked(config.generateTxt.value)
+            for panel in (self.styles, self.lower_styles):
+                panel.set_style(SubtitleStyle())
+                panel.keep_ass.setChecked(False)
+        self.b.picture.subtitle_style = self.styles.value
+        self.style_toggle.setChecked(False)
+        self.style_toggle.setText("字幕样式 ▸")
+        self.audio.setCurrentIndex(0)
+        self.captions.setChecked(True)
 
     def _clear_editor(self):
         self._reset_pair()
@@ -1196,7 +1332,6 @@ class MigrationInterface(QWidget):
         self.cues = []
         self.a.load(None)
         self.b.load(None)
-        self.method.setCurrentIndex(0)
         self.basename.clear()
         self._refresh()
 
@@ -1209,6 +1344,8 @@ class MigrationInterface(QWidget):
             if resume:
                 self._start_queue()
         else:
+            self._reset_task_options()
+            self._refresh()
             self._note("已清空草稿，列表中的任务没有变化。")
 
     def _plan(self):
@@ -1221,20 +1358,25 @@ class MigrationInterface(QWidget):
             points = self._points()
             validate(points, self.b.duration)
         subtitle = None if op == Operation.EXTRACT else self.external
-        if op == Operation.AUTO and self.raw and not self.raw.is_relative_to(self.temp.name):
+        if op == Operation.AUTO and not self._band_settings() and self.raw and not self.raw.is_relative_to(self.temp.name):
             subtitle = self.raw
         if subtitle:
             read_subtitle(subtitle)
         return self._snapshot(op, self.source, self.target, subtitle, points, output)
 
     def _snapshot(self, op, source, target, subtitle, points, output, *, batch=False):
+        bands = self._band_settings() if not subtitle else None
+        if bands:
+            bands.validate(self.dual_area)
+            if op == Operation.EXTRACT and bands.mode == "tracks":
+                bands = replace(bands, mode="both")
         return MigrationPlan(
             operation=op, audio_sync=self.audio_sync and not batch, source=source, target=target, subtitle=subtitle,
             duration=self.b.duration if target else 0, source_duration=self.a.duration if source and not batch else 0,
             mode=self.ocr_mode.currentData(), keep_txt=self.txt.isChecked(),
             audio_tracks=(self.a.track.currentData(), self.b.track.currentData()),
-            points=points, language=self.language.currentData(), area=tuple(self._region()) if not subtitle else (),
-            area_index=self.area.currentIndex(), prefer=self.prefer.isChecked(),
+            points=points, language=self.language.currentData(), area=tuple(self._region()) if not subtitle else (), bilingual=bands,
+            area_index=0 if bands else self.area.currentIndex(), prefer=not bands and self.prefer.isChecked(),
             default=self.default.isChecked(), keep=self.keep.isChecked(), style=self.styles.value,
             keep_ass=self.styles.keep_ass.isChecked(), folder=self.folder,
             basename="" if batch else self.basename.text(), format_index=self.format.currentIndex(), output=output)
@@ -1259,6 +1401,7 @@ class MigrationInterface(QWidget):
             return
         if self.queue_job and self.queue_job.stopping:
             return
+        self._reset_task_options()
         self.edit_item = self.queue.current
         plan = self.edit_item.plan
         self.mode.setCurrentText(plan.operation.value)
@@ -1269,15 +1412,23 @@ class MigrationInterface(QWidget):
         self.basename.setText(plan.basename)
         self.format.setCurrentIndex(plan.format_index)
         self.language.setCurrentIndex(self.language.findData(plan.language))
-        if plan.area_index == self.custom_area and plan.area:
-            self.area.setItemData(self.custom_area, plan.area)
-        self.area.setCurrentIndex(plan.area_index)
+        if plan.bilingual:
+            self.dual_area = plan.area
+            self.band_output.setCurrentIndex(self.band_output.findData(plan.bilingual.mode))
+            self.lower_language.setCurrentIndex(self.lower_language.findData(plan.bilingual.lower_language))
+            self.lower_styles.set_style(plan.bilingual.lower_style)
+            self.edit_band.setCurrentIndex(int(plan.bilingual.mode == "lower"))
+        self.bilingual.setChecked(bool(plan.bilingual))
+        if not plan.bilingual:
+            if plan.area_index == self.custom_area and plan.area:
+                self.area.setItemData(self.custom_area, plan.area)
+            self.area.setCurrentIndex(plan.area_index)
         self.ocr_mode.setCurrentIndex(self.ocr_mode.findData(plan.mode))
         self.txt.setChecked(plan.keep_txt)
         self.prefer.setChecked(plan.prefer)
         self.default.setChecked(plan.default)
         self.keep.setChecked(plan.keep)
-        self.styles._apply(plan.style, save=False)
+        self.styles.set_style(plan.style)
         self.styles.keep_ass.setChecked(plan.keep_ass)
         self.external = self.raw = plan.subtitle
         self.restoring = plan
@@ -1366,43 +1517,32 @@ class MigrationInterface(QWidget):
         self._run_stage(index)
 
     def _clear_region(self):
+        if self._band_settings():
+            self._draw_region(())
+            return
         self.area.setCurrentIndex(self.area.count()-1)
         self.prefer.setChecked(False)
-        self.seek_steps.prefs.remove("area")
         self._note("提取框已清除。请在 A 上拖动画框或选择预设区域。")
 
-    def _remember_region(self):
-        if self._region():
-            self.seek_steps.prefs.setValue("area", ",".join(map(str, self._region())))
-            self.seek_steps.prefs.sync()
-        else:
+    def _area_selected(self, index):
+        if not self.area.itemData(index):
             self._clear_region()
 
-    def _restore_region(self):
-        saved = self.seek_steps.prefs.value("area", "", type=str)
-        try:
-            top, bottom, left, right = map(float, saved.split(","))
-        except ValueError:
-            return
-        if 0 <= top < bottom <= 1 and 0 <= left < right <= 1:
-            region = (top, bottom, left, right)
-            idx = next((i for i in range(self.custom_area) if self.area.itemData(i) == region), self.custom_area)
-            if idx == self.custom_area:
-                self.area.setItemData(idx, region)
-                self.prefer.setChecked(False)
-            self.area.setCurrentIndex(idx)
-
     def _draw_region(self, region):
+        if self._band_settings():
+            self.dual_area = tuple(region) or DEFAULT_AREA
+            self._invalidate_raw()
+            self._note(self._band_problem() or "将自动区分范围内的两种语言。")
+            return
         with QSignalBlocker(self.area), QSignalBlocker(self.prefer):
             self.area.setItemData(self.custom_area, tuple(region))
             self.area.setCurrentIndex(self.custom_area)
             self.prefer.setChecked(False)
         self._invalidate_raw()
-        self._remember_region()
         self._note("已更新提取框，将使用 OCR 识别框内字幕。")
 
     def _region(self):
-        return self.area.currentData()
+        return self.dual_area if self._band_settings() else self.area.currentData()
 
     def _run_stage(self, index):
         self._pause()
@@ -1414,8 +1554,11 @@ class MigrationInterface(QWidget):
                 raw.unlink(missing_ok=True)
                 raw.with_suffix(".ass").unlink(missing_ok=True)
                 target = None if self.chain else output/(self.a.path.stem+"_原稿.srt")
-                fn = partial(prepare_subtitle, self.a.path, raw, target, language, self._region(),
-                             self.prefer.isChecked(), mode=self.ocr_mode.currentData(), txt=self.txt.isChecked())
+                bands = self._band_settings()
+                fn = partial(prepare_subtitle, self.a.path, raw, target, language,
+                             self._region(), self.prefer.isChecked(),
+                             mode=self.ocr_mode.currentData(), txt=self.txt.isChecked(),
+                             bilingual=bands, style=self.styles.value)
                 self.raw = self.external = self.synced = self.result = None
             elif index == 1:
                 points = self._points()
@@ -1431,7 +1574,8 @@ class MigrationInterface(QWidget):
                     return
                 fn = partial(media.mux, self.b.path, self.synced, self._output_path(), self.b.duration,
                              language, self.default.isChecked(), self.keep.isChecked(),
-                             style=self.styles.value, keep_ass=self.styles.keep_ass.isChecked(), keep_txt=self.txt.isChecked())
+                             style=self.styles.value, keep_ass=self.styles.keep_ass.isChecked(),
+                             keep_txt=self.txt.isChecked(), bilingual=self._band_settings())
                 self.result = None
             self._launch(index, fn)
         except (ValueError, OSError) as exc:

@@ -6,6 +6,8 @@ from tempfile import TemporaryDirectory
 
 from . import media
 from .audio_sync import sync_audio
+from .ass import AssDocument
+from .bilingual import Bilingual
 from .style import SubtitleStyle, write_ass
 from .timeline import Point, align, read_srt, validate
 
@@ -44,6 +46,7 @@ class MigrationPlan:
     mode: str = "fast"
     keep_txt: bool = False
     audio_tracks: tuple[int, int] = (-1, -1)
+    bilingual: Bilingual | None = None
 
     def execute(self, report, check, *, checkpoint=None):
         check()
@@ -63,13 +66,21 @@ class MigrationPlan:
             raw = cached or self.subtitle
             if not raw:
                 ass = self.output.suffix.lower() == ".ass"
-                raw = media.extract(self.source, folder/"original.srt", self.language, self.area,
-                                    self.prefer, report, check, preserve_ass=not extract_only or ass, mode=self.mode)
+                if self.bilingual:
+                    raw = self.bilingual.extract(self.source, folder/"original.ass", self.area, self.language,
+                                                 self.style, self.mode, report, check)
+                else:
+                    raw = media.extract(self.source, folder/"original.srt", self.language, self.area,
+                                        self.prefer, report, check, preserve_ass=not extract_only or ass, mode=self.mode)
                 if checkpoint:
                     checkpoint.save("original", raw)
                 check()
             if extract_only:
-                if self.output.suffix.lower() == ".ass" and raw.suffix != ".ass":
+                if self.bilingual and self.output.suffix.lower() == ".srt":
+                    plain = folder/"combined.srt"
+                    AssDocument(raw).text_cues(regions=True).save(str(plain), encoding="utf-8")
+                    raw = plain
+                elif self.output.suffix.lower() == ".ass" and raw.suffix != ".ass":
                     _, size = media._probe(self.source, check)
                     write_ass(folder/"original.ass", read_srt(raw), self.style, *size)
                     raw = folder/"original.ass"
@@ -93,5 +104,5 @@ class MigrationPlan:
             report(-1, "正在检查输出轨道")
             result = media.mux(self.target, synced, self.output, self.duration, self.language,
                                self.default, self.keep, report, check, style=self.style,
-                               keep_ass=self.keep_ass, keep_txt=self.keep_txt)
+                               keep_ass=self.keep_ass, keep_txt=self.keep_txt, bilingual=self.bilingual)
             return result, skipped

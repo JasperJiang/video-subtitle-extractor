@@ -5,10 +5,29 @@ from paddleocr import PaddleOCR
 from backend.tools.hardware_accelerator import HardwareAccelerator
 from backend.tools.paddle_model_config import PaddleModelConfig
 
+
+def crop_for_ocr(image, area):
+    """在原图选区四周保留少量背景以免笔画贴边，返回裁剪图和原点。"""
+    if area is None:
+        return image, 0, 0
+    height, width = image.shape[:2]
+    pad = max(8, round(height * .01))
+    left = max(0, area.xmin - pad)
+    top = max(0, area.ymin - pad)
+    right = min(width, area.xmax + pad)
+    bottom = min(height, area.ymax + pad)
+    region = image[top:bottom, left:right]
+    if not region.flags.c_contiguous:
+        region = region.copy()
+    return region, left, top
+
+
 # 加载文本检测+识别模型
 class OcrRecogniser:
-    def __init__(self):
+    def __init__(self, *, area=None, cpu_threads=None):
         self.recogniser = None
+        self.area = area
+        self.cpu_threads = cpu_threads
         # 占位，应该由main.py初始化
         self.hardware_accelerator = HardwareAccelerator()
 
@@ -25,6 +44,7 @@ class OcrRecogniser:
         if not self.recogniser:
             self.recogniser = self.init_model()
 
+        image, left, top = crop_for_ocr(image, self.area)
         # PaddleOCR 3.x: 使用 predict_iter 获取结果
         results = list(self.recogniser.predict_iter(image))
         if not results:
@@ -43,7 +63,8 @@ class OcrRecogniser:
         dt_box = []
         coordinate_list = []
         for poly in dt_polys:
-            points = [(int(p[0]), int(p[1])) for p in poly]
+            # 选区过滤、双语分组和调试图都使用原视频坐标。
+            points = [(int(p[0])+left, int(p[1])+top) for p in poly]
             # 取 AABB 用于排序
             xs = [p[0] for p in points]
             ys = [p[1] for p in points]
@@ -100,6 +121,8 @@ class OcrRecogniser:
             text_rec_score_thresh=0,
             device=device,
         )
+        if device == 'cpu' and self.cpu_threads is not None:
+            kwargs['cpu_threads'] = self.cpu_threads
         if model_config.DET_MODEL_NAME:
             kwargs['text_detection_model_name'] = model_config.DET_MODEL_NAME
         if model_config.REC_MODEL_NAME:

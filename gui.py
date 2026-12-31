@@ -39,7 +39,9 @@ class SubtitleExtractorGUI(PlatformWindow):
             self.install_pages(self.homeInterface, self.timelineSyncInterface, self.advancedSettingInterface)
         self._normal_margins = restore_window(self, config)
         config.appRestartSig.connect(self._show_restart_tooltip)
-        if config.checkUpdateOnStartup.value:
+        if config.checkUpdateOnStartup.value and sys.platform == "darwin":
+            QTimer.singleShot(2000, self, lambda: self.updater.check(automatic=True))
+        elif config.checkUpdateOnStartup.value:
             QTimer.singleShot(2000, self, lambda: self.advancedSettingInterface.check_update(ignore=True))
 
     def _show_restart_tooltip(self):
@@ -57,6 +59,7 @@ class SubtitleExtractorGUI(PlatformWindow):
         if self.isVisible():
             save_window(self, config, self._normal_margins)
         if hasattr(self, "migration"):
+            self.updater.shutdown()
             self.migration.shutdown()
         ProcessManager.instance().terminate_all()
         if hasattr(self, "homeInterface") and self.homeInterface.video_cap is not None:

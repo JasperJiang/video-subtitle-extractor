@@ -20,6 +20,8 @@ from backend.tools.constant import VideoSubFinderDecoder
 class AdvancedSettingInterface(ScrollArea):
     """高级设置页面"""
     
+    update_requested = QtCore.Signal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.version_manager = VersionService()
@@ -288,6 +290,9 @@ class AdvancedSettingInterface(ScrollArea):
         ignore: bool
             ignore message box when no updates are available
         """
+        if sys.platform == "darwin":
+            self.update_requested.emit()
+            return
         TaskExecutor.runTask(self.version_manager.has_new_version).then(
             lambda success: self.on_version_info_fetched(success, ignore))
 

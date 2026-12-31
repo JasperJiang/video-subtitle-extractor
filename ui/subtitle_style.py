@@ -1,14 +1,10 @@
 """字幕迁移页的行内样式设置。"""
-from dataclasses import asdict
-import json
-from pathlib import Path
 
-from PySide6.QtCore import QSettings, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (QCheckBox, QColorDialog, QFontComboBox, QFrame, QLabel,
                                QPushButton, QSpinBox, QVBoxLayout)
 
-from backend.config import config
 from backend.migration.style import SubtitleStyle
 from ui.migration_preview import button, row
 
@@ -42,8 +38,6 @@ class SubtitleStylePanel(QFrame):
 
     def __init__(self):
         super().__init__()
-        path = Path(config.file).with_name("subtitle-style.ini")
-        self.prefs = QSettings(str(path), QSettings.IniFormat)
         self.setFrameShape(QFrame.StyledPanel)
         layout = QVBoxLayout(self)
         self.font_box = QFontComboBox()
@@ -64,7 +58,7 @@ class SubtitleStylePanel(QFrame):
         self.opacity.setRange(1, 100)
         self.opacity.setSuffix("%")
         self.opacity.setAccessibleName("背景不透明度")
-        self.reset = button("恢复默认", lambda: self._apply(SubtitleStyle()))
+        self.reset = button("恢复默认", lambda: self.set_style(SubtitleStyle()))
         self.keep_ass = QCheckBox("另存 ASS")
         self.keep_ass.setToolTip("额外保留带字体和背景样式的字幕文件")
         layout.addLayout(row(QLabel("字体"), self.font_box, QLabel("字号"), self.size_box,
@@ -74,11 +68,7 @@ class SubtitleStylePanel(QFrame):
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         layout.addWidget(self.hint)
-        try:
-            initial = SubtitleStyle(**json.loads(self.prefs.value("style", "{}")))
-        except (ValueError, TypeError, AttributeError):
-            initial = SubtitleStyle()
-        self._apply(initial, save=False)
+        self.set_style(SubtitleStyle())
         self.font_box.currentFontChanged.connect(self._update)
         self.size_box.valueChanged.connect(self._update)
         self.bold.toggled.connect(self._update)
@@ -87,7 +77,7 @@ class SubtitleStylePanel(QFrame):
         self.back_color.changed.connect(self._update)
         self.opacity.valueChanged.connect(self._update)
 
-    def _apply(self, style, save=True):
+    def set_style(self, style):
         self.loading = True
         self.font_box.setCurrentFont(QFont(style.family))
         self.size_box.setValue(style.size)
@@ -97,9 +87,9 @@ class SubtitleStylePanel(QFrame):
         self.back_color.set_color(style.background)
         self.opacity.setValue(style.opacity or 65)
         self.loading = False
-        self._update(save=save)
+        self._update()
 
-    def _update(self, *_, save=True):
+    def _update(self, *_):
         if self.loading:
             return
         enabled = self.background.isChecked()
@@ -109,8 +99,6 @@ class SubtitleStylePanel(QFrame):
         self.value = SubtitleStyle(family, self.size_box.value(), self.bold.isChecked(),
                                    self.text_color.color, self.back_color.color,
                                    self.opacity.value() if enabled else 0)
-        if save:
-            self.prefs.setValue("style", json.dumps(asdict(self.value), ensure_ascii=False))
         self.changed.emit(self.value)
 
     def use_source_style(self, preserve):

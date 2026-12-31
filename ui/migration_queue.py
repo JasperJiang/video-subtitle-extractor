@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QHeaderView, QLabel, QSizePolicy, QTreeWidget, QT
 
 from ui.migration_preview import button, row
 from backend.config import config
+from backend.migration.bilingual import MODES
 from backend.migration.storage import Entry, QueueStore
 
 
@@ -88,7 +89,7 @@ class MigrationQueue(QWidget):
         self.down = button("下移", lambda: self._move(1))
         self.edit = button("编辑任务", self.edit_requested.emit)
         self.apply_area = button("复用提取框", self.apply_region)
-        self.apply_area.setToolTip("将此项提取框应用到其他等待提取的任务，并使用 OCR")
+        self.apply_area.setToolTip("复用到同为单语或同为双语的等待任务，保留每项的语言和样式")
         self.retry = button("重新排队", self._retry)
         self.remove = button("移出队列", self._remove)
         self.remove.setToolTip("运行期间可移除等待中的任务。原文件和已导出的文件都会保留。")
@@ -255,13 +256,19 @@ class MigrationQueue(QWidget):
             self._remove()
         menu.deleteLater()
 
+    def _region_targets(self):
+        source = self.current.plan
+        return [item for item in self.items if item is not self.current and item.state == "等待中"
+                and item.plan.area
+                and bool(item.plan.bilingual) == bool(source.bilingual)]
+
     def apply_region(self):
         selected = self.current.plan
         count = 0
-        for item in self.items:
-            if item is not self.current and item.state == "等待中" and item.plan.area:
-                item.configure(replace(item.plan, area=selected.area, area_index=selected.area_index, prefer=False))
-                count += 1
+        for item in self._region_targets():
+            item.configure(replace(item.plan, area=selected.area, area_index=selected.area_index,
+                                   prefer=False))
+            count += 1
         self._changed()
         self.detail.setText(f"已将选区应用到其他 {count} 项，将使用 OCR 识别。")
 
@@ -299,8 +306,7 @@ class MigrationQueue(QWidget):
         self.edit.setEnabled(self.can_edit(item))
         self.edit.setToolTip("请先加入或清空当前草稿" if self.has_draft else "")
         self.retry.setEnabled(enabled and item.state in ("失败", "已完成"))
-        self.apply_area.setEnabled(bool(enabled and item.plan.area and any(
-            t is not item and t.state == "等待中" and t.plan.area for t in self.items)))
+        self.apply_area.setEnabled(bool(enabled and item.plan.area and self._region_targets()))
         self.remove.setEnabled(self._can_change(item))
         self.open.setEnabled(item is not None)
         if item:
@@ -310,6 +316,8 @@ class MigrationQueue(QWidget):
                       f"偏移 {plan.points[0].offset/1000:+g} 秒")
             style = ("ASS 原样式" if plan.subtitle and plan.subtitle.suffix.lower() == ".ass"
                      else f"{plan.style.family} {plan.style.size}px")
+            if plan.bilingual:
+                style = f"{MODES[plan.bilingual.mode]} · 上区 {plan.language} / 下区 {plan.bilingual.lower_language}"
             self.detail.setText(f"{timing} · {style} · {item.result or plan.output}"
                                 + ("\n" + item.detail if item.detail else ""))
         else:

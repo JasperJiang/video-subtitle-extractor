@@ -256,6 +256,10 @@ class MigrationUiTest(unittest.TestCase):
         first = w.queue.current
         self.assertEqual(first.plan.area, saved)
         w.queue.back.click()
+        self.assertEqual(w._region(), (.7, 1, 0, 1))
+        self.assertTrue(w.prefer.isChecked())
+        w.mode.setCurrentText("只提取字幕")
+        w.prefer.setChecked(False)
         w.area.setCurrentIndex(1)
         w.a.selected.emit(self.a)
         self.wait(lambda: w.a.duration)
@@ -335,7 +339,7 @@ class MigrationUiTest(unittest.TestCase):
         self.assertNotEqual(first.result, old)
         self.assertTrue(old.exists() and first.result.exists())
 
-    def test_zoom_clear_persist_and_step(self):
+    def test_zoom_clear_and_step_do_not_change_new_task(self):
         from PySide6.QtCore import Qt, QPoint
         from PySide6.QtTest import QTest
         from ui.migration_preview import RegionEditor
@@ -373,8 +377,8 @@ class MigrationUiTest(unittest.TestCase):
         other = MigrationInterface()
         self.addCleanup(other.deleteLater)
         self.addCleanup(other.shutdown)
-        self.assertEqual(w._region(), other._region())
-        for actual, expected in zip(other._region(), (.5, .75, .25, .75)):
+        self.assertEqual(other._region(), (.7, 1, 0, 1))
+        for actual, expected in zip(w._region(), (.5, .75, .25, .75)):
             self.assertAlmostEqual(actual, expected, delta=.002)
 
     def test_no_default_srt_and_separate_txt(self):
@@ -512,6 +516,7 @@ class MigrationUiTest(unittest.TestCase):
         second = self.queue_srt("只校时", .25, self.make_ass())
         q.back.click()
         w.mode.setCurrentText("只封装视频")
+        w.keep.setChecked(True)
         third = self.queue_srt("直接封装", .5, self.make_ass())
         q.start.click()
         self.wait(lambda: not w.job)
@@ -836,6 +841,8 @@ os._exit(73)
         self.assertEqual([item.state for item in q.items], ["已完成", "已完成"])
         self.assertEqual(read_srt(q.current.result)[0].text, "测试字幕")
         q.back.click()
+        self.assertEqual(w.mode.currentText(), "完整迁移")
+        w.mode.setCurrentText("只提取字幕")
         w.a.selected.emit(self.a)
         self.wait(lambda: w.a.duration)
         self.assertEqual(w.start.text(), "加入并开始队列")
@@ -867,8 +874,8 @@ os._exit(73)
         w.styles.background.setChecked(True)
         first = self.queue_srt("同名", -.1)
         q.back.click()
-        w.styles.keep_ass.setChecked(False)
-        w.styles.background.setChecked(False)
+        self.assertFalse(w.keep.isChecked() or w.styles.keep_ass.isChecked() or w.styles.background.isChecked())
+        w.keep.setChecked(True)
         second = self.queue_srt("同名", .3)
         self.assertIsNone(w.b.path)
         self.assertTrue(first.plan.keep_ass)
@@ -892,6 +899,64 @@ os._exit(73)
         q.clear.click()
         self.assertFalse(q.items)
         self.assertTrue((self.folder/"同名.mp4").is_file())
+
+    def test_add_task_uses_preferences_not_previous_settings(self):
+        from backend.config import config
+        from backend.migration.bilingual import DEFAULT_AREA
+        w, q = self.w, self.w.queue
+        for setting in (config.language, config.mode, config.generateTxt, config.saveDirectory):
+            self.addCleanup(setattr, setting, "value", setting.value)
+        config.language.value = "en"
+        config.mode.value = "accurate"
+        config.generateTxt.value = True
+        config.saveDirectory.value = str(self.folder)
+        w.mode.setCurrentText("只提取字幕")
+        w.extract_format.setCurrentText("ASS")
+        w.format.setCurrentText("MKV")
+        w.folder = self.folder/"custom"
+        w.folder.mkdir()
+        w.language.setCurrentIndex(w.language.findData("ch"))
+        w.ocr_mode.setCurrentIndex(w.ocr_mode.findData("fast"))
+        w.txt.setChecked(False)
+        w.default.setChecked(False)
+        w.keep.setChecked(True)
+        w.styles.keep_ass.setChecked(True)
+        w.styles.size_box.setValue(90)
+        w._draw_region((.5,.8,.1,.9))
+        w.bilingual.click()
+        w.lower_language.setCurrentIndex(w.lower_language.findData("korean"))
+        w.lower_styles.size_box.setValue(39)
+        w._draw_region((.6,.9,.1,.8))
+        w.band_output.setCurrentIndex(w.band_output.findData("lower"))
+        w.a.selected.emit(self.a)
+        self.wait(lambda: w.a.duration)
+        w.enqueue.click()
+        plan = q.current.plan
+        q.back.click()
+        self.assertEqual(w.mode.currentText(), "完整迁移")
+        self.assertEqual(w.language.currentData(), "en")
+        self.assertEqual(w.ocr_mode.currentData(), "accurate")
+        self.assertTrue(w.txt.isChecked() and w.default.isChecked() and w.prefer.isChecked())
+        self.assertFalse(w.keep.isChecked() or w.styles.keep_ass.isChecked() or w.bilingual.isChecked())
+        self.assertEqual(w.styles.value, SubtitleStyle())
+        self.assertEqual(w.lower_styles.value, SubtitleStyle())
+        self.assertEqual(w.lower_language.currentData(), "japan")
+        self.assertEqual(w.dual_area, DEFAULT_AREA)
+        self.assertEqual(w.band_output.currentData(), "both")
+        self.assertEqual(w.area.itemData(w.custom_area), (.72, .94, .1, .9))
+        self.assertEqual(w.extract_format.currentText(), "SRT")
+        self.assertEqual(w.format.currentIndex(), 0)
+        self.assertEqual(w._destination(), self.folder)
+        self.assertIsNone(w.folder)
+        w.show_queue.click()
+        q.edit.click()
+        self.wait(lambda: w.a.duration and not w.restoring)
+        self.assertEqual(w._plan(), plan)
+        w.reset_draft.click()
+        q.back.click()
+        self.assertFalse(w.bilingual.isChecked())
+        self.assertEqual(w.styles.value, SubtitleStyle())
+        self.assertEqual(q.current.plan, plan)
 
     def test_dual_manual_default_and_optional_scan(self):
         w = self.w

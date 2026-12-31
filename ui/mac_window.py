@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QApplication, QMainWindow, QScrollArea
 
 from backend.config import config, tr
 from ui.mac_settings import SettingsWindow
+from ui.mac_update import MacUpdater
 from ui.migration_interface import MigrationInterface
 
 
@@ -18,6 +19,7 @@ class MacWindow(QMainWindow):
         scroll.setWidget(self.migration)
         self.setCentralWidget(scroll)
         self.preferences = SettingsWindow(self)
+        self.updater = MacUpdater(self)
         self.advancedSettingInterface = self.preferences.advanced
         self.migration.preferences.clicked.connect(self.show_settings)
         self.setMinimumSize(640, 480)
@@ -46,6 +48,8 @@ class MacWindow(QMainWindow):
         action(file_menu, tr["SubtitleExtractorGUI"]["Open"] + "…", QKeySequence.Open,
                self._open_video)
         action(file_menu, "关闭窗口" if chinese else "Close Window", QKeySequence.Close, self.close)
+        action(file_menu, "检查更新…" if chinese else "Check for Updates…", "",
+               self.updater.check, QAction.ApplicationSpecificRole)
         action(file_menu, "设置…" if chinese else "Settings…", "Ctrl+,",
                self.show_settings, QAction.PreferencesRole)
         action(file_menu, "退出" if chinese else "Quit", QKeySequence.Quit,

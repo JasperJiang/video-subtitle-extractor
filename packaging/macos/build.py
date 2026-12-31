@@ -20,6 +20,21 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
+def relocate(runtime):
+    # uv 的构建配置和动态库 ID 含开发机绝对路径。安装后使用包内解释器路径。
+    library = runtime / "lib" / LIB
+    run("install_name_tool", "-id", "@rpath/" + LIB, library)
+    run("codesign", "--force", "--sign", "-", "--timestamp=none", library)
+    for data in (runtime / "lib/python3.12").glob("_sysconfigdata_*.py"):
+        body = data.read_text().replace(str(BASE), "{runtime}")
+        data.write_text(body + """
+import sys
+for key, value in build_time_vars.items():
+    if isinstance(value, str):
+        build_time_vars[key] = value.replace("{runtime}", sys.base_prefix)
+""")
+
+
 def build(dest):
     contents = dest / "Contents"
     resources = contents / "Resources"
@@ -46,10 +61,15 @@ def build(dest):
             for scale, suffix in [(1, ""), (2, "@2x")]:
                 run("sips", "-Z", str(n * scale), icon, "--out", icons / f"icon_{n}x{n}{suffix}.png")
         run("iconutil", "-c", "icns", icons, "-o", resources / "SubtitleWorkshop.icns")
-    version = re.search(r'^VERSION = "([^"]+)"', (app / "backend/config.py").read_text(), re.M)[1]
+    # 与 Windows 构建共用版本来源，不执行有界面依赖的配置模块。
+    config = (app / "backend/config.py").read_text()
+    version = re.search(r'^VERSION = "([0-9]+\.[0-9]+)"$', config, re.M)
+    build_number = re.search(r'^BUILD_NUMBER = ([1-9][0-9]*)$', config, re.M)
+    if not version or not build_number:
+        raise ValueError("请检查两段式公开版本号和内部构建号")
     metadata = dict(CFBundleExecutable=binary.name, CFBundleName=NAME, CFBundleDisplayName=NAME,
                     CFBundleIdentifier=ID, CFBundleIconFile="SubtitleWorkshop.icns", CFBundlePackageType="APPL",
-                    CFBundleVersion=version, CFBundleShortVersionString=version,
+                    CFBundleVersion=build_number[1], CFBundleShortVersionString=version[1],
                     NSHighResolutionCapable=True, NSPrincipalClass="NSApplication",
                     LSApplicationCategoryType="public.app-category.video")
     (contents / "Info.plist").write_bytes(plistlib.dumps(metadata))
@@ -61,6 +81,7 @@ def build(dest):
     site = Path("lib/python3.12/site-packages")
     shutil.copytree(Path(sys.prefix) / site, runtime / site, symlinks=True,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "QtWebEngine*", "_virtualenv.*"))
+    relocate(runtime)
     run("clang", Path(__file__).with_name("launcher.c"), "-I", BASE / "include/python3.12",
         BASE / "lib" / LIB, "-headerpad_max_install_names", "-o", binary)
     run("install_name_tool", "-change", BASE / "lib" / LIB,

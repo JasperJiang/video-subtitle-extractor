@@ -7,6 +7,7 @@ import sqlite3
 from uuid import uuid4
 
 from .media import LOG
+from .bilingual import Bilingual
 from .queue import MigrationPlan, Operation
 from .style import SubtitleStyle
 from .timeline import Point, Status, read_subtitle
@@ -35,6 +36,14 @@ class Entry:
         for name in ("area", "audio_tracks"):
             plan[name] = tuple(plan[name])
         plan["style"] = SubtitleStyle(**plan["style"])
+        if dual := plan.get("bilingual"):
+            # 旧版保存了两个独立选区。恢复时用并集覆盖两种语言。
+            if lower := dual.pop("lower_area", None):
+                areas = [a for a in (plan["area"], lower) if a]
+                top, bottom, left, right = zip(*areas)
+                plan["area"] = min(top), max(bottom), min(left), max(right)
+            dual["lower_style"] = SubtitleStyle(**dual["lower_style"])
+            plan["bilingual"] = Bilingual(**dual)
         points = []
         for values in plan["points"]:
             suggested = values.pop("suggested")

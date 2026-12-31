@@ -6,6 +6,10 @@ on:
       - '**'
   workflow_dispatch:
     inputs:
+      publish_prerelease:
+        description: '发布 Windows 预发布版'
+        type: boolean
+        default: false
       ssh:
         description: 'SSH connection to Actions'
         required: false
@@ -82,10 +86,11 @@ jobs:
           mv vse-v${{ env.VERSION }}-windows-directml.7z.001 vse-v${{ env.VERSION }}-windows-directml.7z; fi
       shell: bash
     - name: Release
+      if: github.event_name == 'workflow_dispatch' && inputs.publish_prerelease
       uses: softprops/action-gh-release@v1
       with:
         prerelease: true
-        tag_name: ${{ env.VERSION }}
+        tag_name: windows-v${{ env.VERSION }}
         target_commitish: ${{ github.sha }}
         name: 硬字幕提取器 v${{ env.VERSION }}
         files: |

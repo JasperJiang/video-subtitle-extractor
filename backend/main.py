@@ -27,7 +27,7 @@ import subprocess
 from backend.config import *
 from backend.tools.hardware_accelerator import HardwareAccelerator
 from backend.tools import reformat
-from backend.tools.ocr import OcrRecogniser, get_coordinates
+from backend.tools.ocr import OcrRecogniser, crop_for_ocr, get_coordinates
 from backend.tools import subtitle_ocr
 from backend.tools.paddle_model_config import PaddleModelConfig
 from backend.tools.process_manager import ProcessManager
@@ -44,17 +44,17 @@ class SubtitleExtractor:
     视频字幕提取类
     """
 
-    def __init__(self, vd_path, *, work_dir=None):
+    def __init__(self, vd_path, *, work_dir=None, profile=None):
         # 线程锁
         self.lock = threading.RLock()
         # 用户指定的字幕区域位置
         self.sub_area = None
+        self.collect_boxes = False
+        self.profile = profile
         self.hardware_accelerator = HardwareAccelerator.instance()
         # 是否使用硬件加速
         self.hardware_accelerator.set_enabled(config.hardwareAcceleration.value)
         self.model_config = PaddleModelConfig(self.hardware_accelerator)
-        # 创建字幕检测对象
-        self.sub_detector = SubtitleDetect()
         # 视频路径
         self.video_path = vd_path
         self.video_cap = cv2.VideoCapture(vd_path)
@@ -146,7 +146,7 @@ class SubtitleExtractor:
         if self.sub_area is not None:
             if platform.system() in ['Windows', 'Linux', 'Darwin']:
                 # 使用GPU且使用accurate模式时才开放此方法：
-                if self.hardware_accelerator.has_accelerator() and config.mode.value == 'accurate':
+                if not self.collect_boxes and self.hardware_accelerator.has_accelerator() and config.mode.value == 'accurate':
                     self.extract_frame_by_det()
                 else:
                     self.extract_frame_by_vsf()
@@ -188,7 +188,11 @@ class SubtitleExtractor:
         # 打印开始字幕生成提示
         self.append_output(tr['Main']['StartGenerateSub'])
         # 判断是否使用了vsf提取字幕
-        if self.use_vsf:
+        if self.collect_boxes:
+            from backend.migration.bilingual import save_boxes
+            save_boxes(self.raw_subtitle_path, pysrt.open(self.vsf_subtitle), self.subtitle_output_path,
+                       self.sub_area, self._timestamp_to_frameno)
+        elif self.use_vsf:
             # 如果使用了vsf提取字幕，则使用vsf的字幕生成方法
             self.generate_subtitle_file_vsf()
         else:
@@ -197,7 +201,7 @@ class SubtitleExtractor:
 
         self.update_progress(post=90)
 
-        if config.wordSegmentation.value:
+        if config.wordSegmentation.value and not self.collect_boxes:
             reformat.execute(self.subtitle_output_path, config.language.value)
         self.append_output(tr['Main']['FinishGenerateSub'], f"{round(time.time() - start_time, 2)}s")
         self.append_output('-----------------------------')
@@ -277,6 +281,8 @@ class SubtitleExtractor:
         通过检测字幕区域位置提取字幕帧
         """
 
+        # 仅逐帧检测分支需要这个模型，VideoSubFinder 路径无需重复加载。
+        detector = SubtitleDetect(cpu_threads=self.profile.ocr if self.profile else None)
         # 当前视频帧的帧号
         current_frame_no = 0
         frame_lru_list = []
@@ -291,7 +297,7 @@ class SubtitleExtractor:
         start_end_frame_no = []
         start_frame = None
         if self.ocr is None:
-            self.ocr = OcrRecogniser()
+            self.ocr = self._new_recogniser()
         while self.video_cap.isOpened():
             ret, frame = self.video_cap.read()
             # 如果读取视频帧失败（视频读到最后一帧）
@@ -300,7 +306,10 @@ class SubtitleExtractor:
             # 读取视频帧成功
             current_frame_no += 1
             tbar.update(1)
-            dt_boxes, elapse = self.sub_detector.detect_subtitle(frame)
+            region, left, top = crop_for_ocr(frame, self.sub_area if self.profile else None)
+            dt_boxes, _ = detector.detect_subtitle(region)
+            if len(dt_boxes) and (left or top):
+                dt_boxes = dt_boxes + (left, top)
             has_subtitle = False
             sub_area = self.sub_area
             if sub_area is not None:
@@ -445,7 +454,7 @@ class SubtitleExtractor:
 
         def vsf_output(out, ):
             duration_ms = (self.frame_count / self.fps) * 1000
-            last_total_ms = 0
+            last_total_ms = -1
             for line in iter(out.readline, b''):
                 line = line.decode("utf-8")
                 # self.append_output('line', line, type(line), line.startswith('Frame: '))
@@ -490,13 +499,15 @@ class SubtitleExtractor:
         left_end = self.sub_area.xmin / self.frame_width
         # re：图像右半部分所占百分比，取值【0-1】
         right_end = self.sub_area.xmax / self.frame_width
-        if (not self.hardware_accelerator.has_cuda()) and len(self.hardware_accelerator.onnx_providers) > 0:
+        if self.profile:
+            cpu_count = self.profile.finder
+        elif config.videoSubFinderCpuCores.value > 0:
+            cpu_count = config.videoSubFinderCpuCores.value
+        elif (not self.hardware_accelerator.has_cuda()) and len(self.hardware_accelerator.onnx_providers) > 0:
             cpu_count = multiprocessing.cpu_count()
         else:
             # 留2核心来给其他任务使用
             cpu_count = max(multiprocessing.cpu_count() - 2, 1)
-        if config.videoSubFinderCpuCores.value > 0:
-            cpu_count = config.videoSubFinderCpuCores.value
         if platform.system() == 'Windows':
             # 定义执行命令
             cmd = f"{path_vsf} --use_cuda -c -r -i \"{self.video_path}\" -o \"{self.temp_output_dir}\" -ces \"{self.vsf_subtitle}\" "
@@ -938,12 +949,16 @@ class SubtitleExtractor:
                     area_text.append(content[0])
         return area_text
 
+    def _new_recogniser(self):
+        return OcrRecogniser(area=self.sub_area if self.profile else None,
+                             cpu_threads=self.profile.ocr if self.profile else None)
+
     def _compare_ocr_result(self, result_cache, img1, img1_no, img2, img2_no):
         """
         比较两张图片预测出的字幕区域文本是否相同
         """
         if self.ocr is None:
-            self.ocr = OcrRecogniser()
+            self.ocr = self._new_recogniser()
         if img1_no in result_cache:
             area_text1 = result_cache[img1_no]['text']
         else:
@@ -1053,10 +1068,12 @@ class SubtitleExtractor:
         options = {
             'REC_CHAR_TYPE': config.language.value,
             'MODE': config.mode.value,
+            'PROFILE': self.profile,
             'PREVIEW': hasattr(self, 'preview_frame'),
             'LOSS_DIR': getattr(self, 'loss_dir', None),
             'DROP_SCORE': config.dropScore.value / 100.0,
-            'SUB_AREA_DEVIATION_RATE': config.subtitleAreaDeviationRate.value / 100.0,
+            # 双语按文字框中心选行，允许识别框边缘略超出选区。
+            'SUB_AREA_DEVIATION_RATE': float('inf') if self.collect_boxes else config.subtitleAreaDeviationRate.value / 100.0,
             'DEBUG_OCR_LOSS': config.debugOcrLoss.value,
             'HARDWARD_ACCELERATOR': self.hardware_accelerator,
         }

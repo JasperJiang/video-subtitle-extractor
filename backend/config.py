@@ -1,15 +1,18 @@
 
 import os
+import sys
 from pathlib import Path
 from qfluentwidgets import (qconfig, ConfigItem, QConfig, OptionsValidator, BoolValidator, OptionsConfigItem, 
                             EnumSerializer, RangeValidator, RangeConfigItem, ConfigValidator)
-from backend.branding import APP_ID
+from backend.branding import APP_ID, MAC_REPOSITORY
 from backend.tools.constant import SubtitleArea, VideoSubFinderDecoder
 import configparser
 
-# 项目版本号
-VERSION = "2.2.0"
-PROJECT_HOME_URL = "https://github.com/YaoFANGUK/video-subtitle-extractor"
+# 仅正式发布时变更 VERSION。调试构建可单独递增 BUILD_NUMBER。
+VERSION = "2.3"
+BUILD_NUMBER = 2301
+
+PROJECT_HOME_URL = "https://github.com/" + (MAC_REPOSITORY if sys.platform == "darwin" else "YaoFANGUK/video-subtitle-extractor")
 PROJECT_ISSUES_URL = PROJECT_HOME_URL + "/issues"
 PROJECT_RELEASES_URL = PROJECT_HOME_URL + "/releases"
 PROJECT_UPDATE_URLS = [
@@ -56,6 +59,8 @@ class Config(QConfig):
     # 是否生成TXT文本字幕
     generateTxt = ConfigItem("Main", "GenerateTxt", False, BoolValidator())
     queueByDefault = ConfigItem("Migration", "QueueByDefault", True, BoolValidator())
+    performanceMode = OptionsConfigItem("Migration", "PerformanceMode", "balanced",
+                                        OptionsValidator(["eco", "balanced", "high"]))
     # 每张图中同时识别6个文本框中的文本，GPU显存越大，该数值可以设置越大
     recBatchNumber = RangeConfigItem("Main", "RecBatchNumber", 6, RangeValidator(1, 100))
     # DB算法每个batch识别多少张，默认为10

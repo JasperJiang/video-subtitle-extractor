@@ -34,12 +34,21 @@ def _time(cs):
 
 
 def write_ass(path, subs, style, width=1920, height=1080):
+    write_layers(path, [("Default", subs, style, 54)], width, height)
+
+
+def _style_line(name, style, margin, bottom):
     foreground = _color(style.color)
     background = _color(style.background, style.opacity)
     border = background if style.opacity else _color("#000000")
     mode, thickness = (3, 6) if style.opacity else (1, 2)
+    return f"Style: {name},{style.family},{style.size},{foreground},{foreground},{border},{background},{-int(style.bold)},0,0,0,100,100,0,0,{mode},{thickness},0,2,{margin},{margin},{bottom},1"
+
+
+def write_layers(path, layers, width=1920, height=1080, *, margins=None):
     resolution = round(1080*width/height)
     margin = round(resolution*.035)
+    styles = "\n".join(_style_line(name, style, margin, bottom) for name, _, style, bottom in layers)
     with path.open("w", encoding="utf-8") as f:
         f.write(f"""[Script Info]
 ScriptType: v4.00+
@@ -49,15 +58,17 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{style.family},{style.size},{foreground},{foreground},{border},{background},{-int(style.bold)},0,0,0,100,100,0,0,{mode},{thickness},0,2,{margin},{margin},54,1
+{styles}
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """)
-        for sub in subs:
+        events = [(sub, layer, name) for layer, (name, subs, _, _) in enumerate(layers) for sub in subs]
+        for sub, layer, name in sorted(events, key=lambda row: row[0].start.ordinal):
             # 按纯文本写入，避免来源字幕的样式标记覆盖用户选择。
             text = sub.text_without_tags.replace("\\", "\\\u2060").replace("{", r"\{").replace("}", r"\}")
             text = text.replace("\n", r"\N")
             start = (sub.start.ordinal+5)//10
             end = max(start+1, (sub.end.ordinal+5)//10)
-            f.write(f"Dialogue: 0,{_time(start)},{_time(end)},Default,,0,0,0,,{text}\n")
+            bottom = margins.get(sub.index, 0) if margins and layer == 0 else 0
+            f.write(f"Dialogue: {layer},{_time(start)},{_time(end)},{name},,0,0,{bottom},,{text}\n")

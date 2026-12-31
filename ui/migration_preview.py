@@ -77,6 +77,8 @@ class Picture(QWidget):
         super().__init__()
         self.caption = caption
         self.subtitle = ""
+        self.blocks = None
+        self.block_styles = None
         self.subtitle_style = SubtitleStyle()
         self.show_sample = False
         self.frame = QImage()
@@ -124,11 +126,16 @@ class Picture(QWidget):
             rect = self.image_rect()
             painter.drawImage(rect, self.frame)
         text = self.subtitle or ("字幕样式预览  Aa" if self.show_sample else "")
-        if text:
-            self._draw_caption(painter, rect, text)
+        if self.block_styles and (self.blocks or self.show_sample):
+            blocks = self.blocks or ("上区字幕  Aa", "下区字幕  あ")
+            offset = 0
+            for block, style in reversed(list(zip(blocks, self.block_styles))):
+                if block and style:
+                    offset += self._draw_caption(painter, rect, block, style, offset) + 3
+        elif text:
+            self._draw_caption(painter, rect, text, self.subtitle_style)
 
-    def _draw_caption(self, painter, rect, text):
-        style = self.subtitle_style
+    def _draw_caption(self, painter, rect, text, style, offset=0):
         scale = rect.height()/1080
         font = QFont(style.family)
         font.setPixelSize(max(6, round(style.size*scale)))
@@ -137,9 +144,9 @@ class Picture(QWidget):
         painter.setClipRect(rect)
         flags = Qt.AlignHCenter | Qt.AlignBottom | Qt.TextWordWrap | Qt.TextWrapAnywhere
         margin = round(rect.width()*.035)
-        area = rect.adjusted(margin, 0, -margin, -round(54*scale))
+        area = rect.adjusted(margin, 0, -margin, -round(54*scale)-offset)
+        box = painter.boundingRect(area, flags, text)
         if style.opacity:
-            box = painter.boundingRect(area, flags, text)
             shade = QColor(style.background)
             shade.setAlphaF(style.opacity/100)
             pad = max(2, round(6*scale))
@@ -151,6 +158,7 @@ class Picture(QWidget):
                 painter.drawText(area.translated(x*weight, y*weight), flags, text)
         painter.setPen(QColor(style.color))
         painter.drawText(area, flags, text)
+        return box.height()
 
 
 class Clip(QWidget):

@@ -13,6 +13,8 @@ import threading
 import imageio_ffmpeg
 
 from .ass import AssDocument
+from .bilingual import UPPER, LOWER, tracks_from_ass
+from .performance import current_profile
 from .timeline import read_srt, read_subtitle
 from .style import SubtitleStyle, write_ass
 
@@ -71,7 +73,13 @@ def _tracks(path, check):
 LOG, PREVIEW = -2, -3
 
 
-def _ocr_process(messages, stop, source, output, language, area, mode):
+def _ocr_process(messages, stop, source, output, language, area, mode, collect_boxes, profile):
+    if profile:
+        messages.put((LOG, profile.summary()))
+        try:
+            profile.configure_worker()
+        except OSError as exc:
+            messages.put((LOG, f"系统未允许调整后台优先级，仍使用线程限制 · {exc}"))
     from backend.config import config
     from backend.bean.subtitle_area import SubtitleArea
     from backend.main import SubtitleExtractor
@@ -87,6 +95,9 @@ def _ocr_process(messages, stop, source, output, language, area, mode):
     threading.Thread(target=cancel, daemon=True).start()
     try:
         config.language.value = language
+        if collect_boxes:
+            from backend.tools.constant import SubtitleArea as FrameArea
+            config.subtitleArea.value = FrameArea.UNKNOWN
         if mode:
             config.mode.value = mode
         config.generateTxt.value = False  # 在发布最终结果时统一生成
@@ -97,7 +108,8 @@ def _ocr_process(messages, stop, source, output, language, area, mode):
             debug.mkdir(parents=True, exist_ok=True)
             workspace = Path(tempfile.mkdtemp(prefix="run-", dir=debug))
             messages.put((LOG, f"OCR 调试目录 · {workspace}"))
-        engine = SubtitleExtractor(str(source), work_dir=workspace)
+        engine = SubtitleExtractor(str(source), work_dir=workspace, profile=profile)
+        engine.collect_boxes = collect_boxes
         engine.loss_dir = str(workspace/"loss")
         engine.preview_frame = lambda data: messages.put((PREVIEW, data))
         engine.append_output = lambda *args: messages.put((LOG, " ".join(map(str, args))))
@@ -122,7 +134,8 @@ def _ocr_process(messages, stop, source, output, language, area, mode):
         manager.terminate_all()
 
 
-def extract(source, output, language, area, prefer_text, report, check, *, preserve_ass=False, mode=None):
+def extract(source, output, language, area, prefer_text, report, check, *, preserve_ass=False,
+            mode=None, collect_boxes=False, profile=None):
     if prefer_text:
         tracks = _tracks(source, check)
         for idx, (kind, codec) in enumerate(tracks):
@@ -139,7 +152,8 @@ def extract(source, output, language, area, prefer_text, report, check, *, prese
     report(-1, "正在启动 OCR")
     ctx = multiprocessing.get_context("spawn")
     queue, stop = ctx.Queue(), ctx.Event()
-    proc = ctx.Process(target=_ocr_process, args=(queue, stop, source, output, language, area, mode))
+    proc = ctx.Process(target=_ocr_process, args=(queue, stop, source, output, language, area, mode,
+                                                 collect_boxes, profile or current_profile()))
     proc.start()
     try:
         while True:
@@ -159,7 +173,8 @@ def extract(source, output, language, area, prefer_text, report, check, *, prese
         proc.join()
         if proc.exitcode:
             raise ValueError(f"OCR 异常退出（{proc.exitcode}）")
-        read_srt(output)
+        if not collect_boxes:
+            read_srt(output)
     finally:
         if proc.is_alive():
             stop.set()
@@ -213,11 +228,13 @@ def publish(temp, destination, sidecar=None, styled=None, text=None):
 
 
 def mux(target, subtitle, output, duration, language, default, keep, report, check,
-        *, style=None, keep_ass=False, keep_txt=False):
+        *, style=None, keep_ass=False, keep_txt=False, bilingual=None):
     ext = output.suffix[1:].lower()
     if ext not in CODECS:
         raise ValueError("当前容器不支持新增软字幕，请手动选择 MKV 或 MP4。")
     doc = AssDocument(subtitle) if subtitle.suffix.lower() == ".ass" else None
+    if bilingual and not doc:
+        raise ValueError("缺少双语区域信息，请重新提取字幕。")
     subs = doc.cues if doc else read_srt(subtitle)
     if any(sub.end.ordinal > duration for sub in subs):
         raise ValueError("字幕超出目标视频范围，请先校时。")
@@ -235,9 +252,16 @@ def mux(target, subtitle, output, duration, language, default, keep, report, che
         normalized = folder/"captions.srt"
         styled = folder/"captions.ass"
         if doc:
-            doc.save(styled)
+            if bilingual:
+                tracks = tracks_from_ass(doc)
+                if not tracks:
+                    raise ValueError("字幕缺少双语区域信息，请重新提取。")
+                bilingual.write(styled, tracks, style, (width, height))
+                language = bilingual.language(language)
+            else:
+                doc.save(styled)
             # SRT 无法表示矢量绘图。仅将有文字的事件写入纯文本副本。
-            plain = doc.text_cues()
+            plain = doc.text_cues(regions=bool(bilingual))
             if not plain and (keep or ext != "mkv"):
                 raise ValueError("此 ASS 只有图形，请选择 MKV 并关闭另存 SRT。")
             plain.save(str(normalized), encoding="utf-8")
@@ -250,15 +274,35 @@ def mux(target, subtitle, output, duration, language, default, keep, report, che
         copy_ass = ext == "mkv" and bool(doc or style)
         caption_input = styled if copy_ass or (not doc and style and ext != "webm") else normalized
         codec = "copy" if copy_ass else CODECS[ext]
+        # 每条新轨单独指定语言、默认标记并回读验证；原片音视频只复制一次。
+        inputs = [(caption_input, language, subs, style if not doc else None)]
+        if bilingual and bilingual.mode != "both":
+            inputs = []
+            for name, code, appearance in ((UPPER, language, style),
+                                            (LOWER, bilingual.lower_language, bilingual.lower_style)):
+                if (bilingual.mode == "upper" and name == LOWER) or (bilingual.mode == "lower" and name == UPPER):
+                    continue
+                if not tracks.get(name):
+                    raise ValueError("校时后缺少所选区域的字幕，请检查删减范围。")
+                path = folder/(name + (".srt" if ext == "webm" else ".ass"))
+                if ext == "webm":
+                    tracks[name].save(str(path), encoding="utf-8")
+                else:
+                    write_ass(path, tracks[name], appearance, width, height)
+                inputs.append((path, code, tracks[name], appearance))
+
         temp = folder/("result."+ext)
-        args = ["-progress", "pipe:1", "-i", target, "-i", caption_input, "-map", "0",
-                "-map", "1:s:0", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy",
-                f"-c:s:{index}", codec, f"-metadata:s:s:{index}",
-                "language="+LANGUAGES.get(language, "und"), f"-disposition:s:{index}",
-                "default" if default else "0"]
-        if style and not doc and codec == "mov_text":
-            # mov_text 的字号字段仅有一个字节。高度参数将 ASS 字号换算到实际分辨率。
-            args.extend([f"-height:s:{index}", str(min(height, 255*1080//style.size))])
+        args = ["-progress", "pipe:1", "-i", target]
+        for path, *_ in inputs:
+            args.extend(["-i", path])
+        args.extend(["-map", "0", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy"])
+        for i, (_, code, _, appearance) in enumerate(inputs):
+            stream = index+i
+            args.extend(["-map", f"{i+1}:s:0", f"-c:s:{stream}", codec, f"-metadata:s:s:{stream}",
+                         "language="+LANGUAGES.get(code, "und"), f"-disposition:s:{stream}",
+                         "default" if default and i == 0 else "0"])
+            if appearance and codec == "mov_text":
+                args.extend([f"-height:s:{stream}", str(min(height, 255*1080//appearance.size))])
         if default:
             for i in range(index):
                 args.extend([f"-disposition:s:{i}", "-default"])
@@ -270,16 +314,17 @@ def mux(target, subtitle, output, duration, language, default, keep, report, che
         for kind in {kind for kind, _ in streams} | {"Subtitle"}:
             before = [c for k, c in streams if k == kind]
             after = [c for k, c in result if k == kind]
-            if (len(after) != len(before)+(kind == "Subtitle") or after[:len(before)] != before):
+            if (len(after) != len(before)+(len(inputs) if kind == "Subtitle" else 0) or after[:len(before)] != before):
                 raise ValueError("输出流与原片不一致，已停止导出。")
-        recovered = folder/("verify.ass" if copy_ass else "verify.srt")
-        _run(["-i", temp, "-map", f"0:s:{index}", "-c:s", "copy" if copy_ass else "srt", recovered], check)
-        actual = read_subtitle(recovered)
-        if len(actual) != len(subs) or any(
-            abs(a.start.ordinal-b.start.ordinal) > 100 or abs(a.end.ordinal-b.end.ordinal) > 100
-            for a, b in zip(actual, subs)
-        ):
-            raise ValueError("回读字幕条数或时间码不一致，请检查重叠字幕或更换容器。")
+        for i, (_, _, expected, _) in enumerate(inputs):
+            recovered = folder/(f"verify-{i}.ass" if copy_ass else f"verify-{i}.srt")
+            _run(["-i", temp, "-map", f"0:s:{index+i}", "-c:s", "copy" if copy_ass else "srt", recovered], check)
+            actual = read_subtitle(recovered)
+            if len(actual) != len(expected) or any(
+                abs(a.start.ordinal-b.start.ordinal) > 100 or abs(a.end.ordinal-b.end.ordinal) > 100
+                for a, b in zip(actual, expected)
+            ):
+                raise ValueError("回读字幕条数或时间码不一致，请检查重叠字幕或更换容器。")
         check()
         return publish(temp, output, normalized if keep else None, styled if keep_ass else None,
                        text_copy(normalized, keep_txt))

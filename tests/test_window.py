@@ -54,6 +54,56 @@ class MacWindowTest(unittest.TestCase):
         self.window.show()
         QTest.qWait(150)
 
+    def test_update_check_and_deferred_install(self):
+        from backend import mac_update
+        from ui.mac_update import blocked
+        w = self.window
+        updater = w.updater
+        with patch.object(mac_update, "latest", return_value=None):
+            w.preferences.update_button.click()
+            self.assertTrue(updater.job.wait(3000))
+            QTest.qWait(80)
+            self.assertIn("已是最新版本", w.preferences.update_status.text())
+            self.assertTrue(w.preferences.update_button.isEnabled())
+        self.assertFalse(blocked(w.migration))
+        with patch.object(w.migration.queue, "active", object()):
+            self.assertIn("任务", blocked(w.migration))
+        w.migration.basename.setText("草稿")
+        self.assertIn("草稿", blocked(w.migration))
+        with patch.object(mac_update, "latest", return_value=mac_update.Release("3.0", 1)), \
+                patch.object(mac_update, "stage") as stage:
+            updater.installed = Path("/Applications") / mac_update.APP
+            updater.check(automatic=True)
+            self.assertTrue(updater.job.wait(3000))
+            QTest.qWait(80)
+            stage.assert_not_called()
+            self.assertIn("3.0", w.preferences.update_status.text())
+
+    def test_manual_update_waits_and_can_be_cancelled(self):
+        from backend import mac_update
+        w = self.window
+        updater = w.updater
+        with tempfile.TemporaryDirectory() as directory:
+            updater.installed = Path(directory)
+            stage = updater.installed / ".subtitle-update-test"
+            stage.mkdir()
+            w.migration.basename.setText("草稿")
+            with patch.object(mac_update, "latest", return_value=mac_update.Release("3.0", 1)), \
+                    patch.object(mac_update, "stage", return_value=stage), \
+                    patch.object(mac_update, "launch_installer") as launch:
+                w.preferences.update_button.click()
+                self.assertTrue(updater.job.wait(3000))
+                QTest.qWait(80)
+                self.assertIn("草稿", w.preferences.update_status.text())
+                self.assertIsNone(updater.deadline)
+                w.migration.basename.clear()
+                updater._install_when_idle()
+                self.assertIsNotNone(updater.deadline)
+                w.preferences.cancel_update.click()
+                self.assertFalse(stage.exists())
+                self.assertFalse(updater.timer.isActive())
+                launch.assert_not_called()
+
     def test_workspace_and_independent_preferences(self):
         w = self.window
         self.assertIs(w.centralWidget().widget(), w.migration)
@@ -94,6 +144,23 @@ class MacWindowTest(unittest.TestCase):
         self.assertEqual(w.migration._destination(), directory)
         self.assertEqual(prefs.folder.text(), str(directory))
         self.assertTrue(Path(config.file).is_file())
+
+    def test_extraction_performance_settings(self):
+        import json
+        from gui import config
+        for item in (config.performanceMode, config.videoSubFinderCpuCores):
+            self.addCleanup(setattr, item, "value", item.value)
+        prefs = self.window.preferences
+        prefs.tabs.setCurrentIndex(2)
+        self.assertEqual(prefs.performance.currentData(), config.performanceMode.value)
+        prefs.performance.setCurrentIndex(prefs.performance.findData("eco"))
+        self.assertIn("OCR 1 线程", prefs.performance_hint.text())
+        prefs.advanced.video_sub_finder_cpu_cores.slider.setValue(1)
+        self.assertIn("字幕定位 1 线程", prefs.performance_hint.text())
+        prefs.performance.setCurrentIndex(prefs.performance.findData("balanced"))
+        self.assertIn("OCR 2 线程", prefs.performance_hint.text())
+        data = json.loads(Path(config.file).read_text(encoding="utf-8"))
+        self.assertEqual(data["Migration"]["PerformanceMode"], "balanced")
 
     def test_cocoa_buttons(self):
         if self.app.platformName() != "cocoa":

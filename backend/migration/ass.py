@@ -70,7 +70,7 @@ class AssDocument:
             raise ValueError("ASS 中没有可用的 Dialogue 对白。")
         self.cues.sort(key=lambda cue: cue.start.ordinal)
 
-    def text_cues(self):
+    def text_cues(self, *, regions=False):
         """在事件边界拆分重叠对白，兼容一次只能显示一条字幕的播放器。"""
         changes = {}
         for cue in self.cues:
@@ -82,8 +82,17 @@ class AssDocument:
         start = 0
         for end in sorted(changes):
             if active:
-                text = "\n".join(dict.fromkeys(active.values()))
-                result.append(pysrt.SubRipItem(len(result)+1, start, end, text))
+                parts = {"VSE_Upper": [], "VSE_Lower": []}
+                if regions:
+                    for index, text in active.items():
+                        parts[self.events[index][3].strip()].append(text)
+                blocks = tuple("\n".join(lines) for lines in parts.values())
+                text = ("\n".join(filter(None, blocks)) if regions else
+                        "\n".join(dict.fromkeys(active.values())))
+                cue = pysrt.SubRipItem(len(result)+1, start, end, text)
+                if regions:
+                    cue.blocks = blocks
+                result.append(cue)
             for index, text in changes[end]:
                 if text is None:
                     active.pop(index)
