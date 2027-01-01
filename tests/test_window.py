@@ -112,19 +112,36 @@ class MacWindowTest(unittest.TestCase):
         w.migration.preferences.click()
         QTest.qWait(80)
         self.assertTrue(w.preferences.isWindow() and w.preferences.isVisible())
-        self.assertEqual(w.preferences.tabs.count(), 4)
-        for i in range(4):
+        tabs = w.preferences.tabs
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())], ["通用", "OCR 识别", "视频处理"])
+        self.assertFalse(hasattr(w.preferences, "advanced"))
+        self.assertFalse(hasattr(w, "advancedSettingInterface"))
+        for i in range(tabs.count()):
             w.preferences.tabs.setCurrentIndex(i)
             QTest.qWait(20)
         w.preferences.close()
         self.assertTrue(w.isVisible())
         self.assertFalse(w.preferences.isVisible())
 
+    def test_build_number_in_preferences_and_about(self):
+        from backend.branding import MAC_APP_NAME
+        from backend.config import BUILD_NUMBER, VERSION
+        from PySide6.QtGui import QAction
+        w = self.window
+        self.assertEqual(w.preferences.version_label.text(), f"v{VERSION}（构建号 {BUILD_NUMBER}）")
+        self.assertEqual(w.about_action.menuRole(), QAction.AboutRole)
+        with patch("AppKit.NSApplication") as application:
+            w.about_action.trigger()
+            application.sharedApplication().orderFrontStandardAboutPanelWithOptions_.assert_called_once_with({
+                "ApplicationName": MAC_APP_NAME,
+                "ApplicationVersion": VERSION,
+                "Version": str(BUILD_NUMBER),
+            })
+
     def test_settings_apply_without_restarting(self):
         from gui import config
-        from PySide6.QtWidgets import QComboBox
         w = self.window
-        for item in (config.mode, config.generateTxt, config.saveDirectory, config.queueByDefault):
+        for item in (config.ocrEngine, config.mode, config.generateTxt, config.saveDirectory, config.queueByDefault):
             self.addCleanup(setattr, item, "value", item.value)
         prefs = w.preferences
         self.assertTrue(prefs.queue_default.isChecked())
@@ -133,7 +150,15 @@ class MacWindowTest(unittest.TestCase):
         self.assertNotIn("队列", w.migration.start.text())
         prefs.queue_default.click()
         self.assertEqual(w.migration.start.text(), "加入并开始队列")
-        mode = prefs.tabs.widget(1).findChild(QComboBox)
+        self.assertEqual(prefs.ocr_engine.currentData(), "paddle")
+        prefs.ocr_engine.setCurrentIndex(prefs.ocr_engine.findData("vision"))
+        self.assertEqual(w.migration.ocr_engine.currentData(), "vision")
+        self.assertFalse(prefs.ocr_mode.isEnabled())
+        self.assertFalse(prefs.drop_score.isEnabled())
+        prefs.ocr_engine.setCurrentIndex(prefs.ocr_engine.findData("paddle"))
+        self.assertTrue(prefs.ocr_mode.isEnabled())
+        self.assertTrue(prefs.drop_score.isEnabled())
+        mode = prefs.ocr_mode
         index = (mode.currentIndex()+1) % mode.count()
         mode.setCurrentIndex(index)
         self.assertEqual(w.migration.ocr_mode.currentData(), mode.currentData())
@@ -155,12 +180,35 @@ class MacWindowTest(unittest.TestCase):
         self.assertEqual(prefs.performance.currentData(), config.performanceMode.value)
         prefs.performance.setCurrentIndex(prefs.performance.findData("eco"))
         self.assertIn("OCR 1 线程", prefs.performance_hint.text())
-        prefs.advanced.video_sub_finder_cpu_cores.slider.setValue(1)
+        prefs.thread_limit.setValue(1)
         self.assertIn("字幕定位 1 线程", prefs.performance_hint.text())
         prefs.performance.setCurrentIndex(prefs.performance.findData("balanced"))
         self.assertIn("OCR 2 线程", prefs.performance_hint.text())
         data = json.loads(Path(config.file).read_text(encoding="utf-8"))
         self.assertEqual(data["Migration"]["PerformanceMode"], "balanced")
+
+    def test_native_preferences_preserve_active_controls(self):
+        from gui import config
+        from PySide6.QtWidgets import QFileDialog
+        from backend.tools.constant import VideoSubFinderDecoder
+        prefs = self.window.preferences
+        for item in (config.saveDirectory, config.dropScore, config.thresholdTextSimilarity,
+                     config.subtitleAreaDeviationRate, config.videoSubFinderDecoder):
+            self.addCleanup(setattr, item, "value", item.value)
+        folder = str(Path(config.file).parent)
+        with patch.object(QFileDialog, "getExistingDirectory", side_effect=[folder, ""]):
+            prefs.choose_folder.click()
+            prefs.choose_folder.click()
+        self.assertEqual(prefs.folder.text(), folder)
+        self.assertEqual(self.window.migration._destination(), Path(folder))
+        for control, item in ((prefs.drop_score, config.dropScore), (prefs.similarity, config.thresholdTextSimilarity),
+                              (prefs.deviation, config.subtitleAreaDeviationRate)):
+            updated = (item.value + 1) % 100
+            control.setValue(updated)
+            self.assertEqual(item.value, updated)
+        prefs.decoder.setCurrentIndex(prefs.decoder.findData(VideoSubFinderDecoder.FFMPEG))
+        self.assertEqual(config.videoSubFinderDecoder.value, VideoSubFinderDecoder.FFMPEG)
+        self.assertIn("FFmpeg", prefs.decoder_hint.text())
 
     def test_cocoa_buttons(self):
         if self.app.platformName() != "cocoa":

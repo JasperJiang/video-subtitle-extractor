@@ -13,7 +13,6 @@ from qfluentwidgets import InfoBar, Theme, setFontFamilies, setTheme
 from backend.branding import MAC_APP_ICON, MAC_APP_NAME
 from backend.config import VERSION, config, tr
 from backend.tools.process_manager import ProcessManager
-from ui.advanced_setting_interface import AdvancedSettingInterface
 from ui.window_geometry import restore_window, save_window
 
 if sys.platform == "darwin":
@@ -31,6 +30,7 @@ class SubtitleExtractorGUI(PlatformWindow):
         if sys.platform == "darwin":
             self.install_workspace()
         else:
+            from ui.advanced_setting_interface import AdvancedSettingInterface
             from ui.home_interface import HomeInterface
             from ui.timeline_sync_interface import TimelineSyncInterface
             self.homeInterface = HomeInterface(self)
@@ -59,8 +59,8 @@ class SubtitleExtractorGUI(PlatformWindow):
         if self.isVisible():
             save_window(self, config, self._normal_margins)
         if hasattr(self, "migration"):
-            self.updater.shutdown()
             self.migration.shutdown()
+            self.updater.shutdown()
         ProcessManager.instance().terminate_all()
         if hasattr(self, "homeInterface") and self.homeInterface.video_cap is not None:
             self.homeInterface.video_cap.release()

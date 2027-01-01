@@ -236,7 +236,7 @@ class MigrationUiTest(unittest.TestCase):
         drag(QPoint(30, 20), QPoint(x-30, y//2))
         self.assertFalse(w.playing)
         self.assertEqual(w.area.currentText(), "自定义选区")
-        self.assertFalse(w.prefer.isChecked())
+        self.assertTrue(w.subtitle_source.ocr.isChecked())
         self.assertEqual(w._region(), (20/y, (y//2)/y, 30/x, (x-30)/x))
         anchor = box.selection().center().toPoint()
         drag(anchor, anchor + QPoint(15, 20))
@@ -257,9 +257,9 @@ class MigrationUiTest(unittest.TestCase):
         self.assertEqual(first.plan.area, saved)
         w.queue.back.click()
         self.assertEqual(w._region(), (.7, 1, 0, 1))
-        self.assertTrue(w.prefer.isChecked())
+        self.assertTrue(w.subtitle_source.ocr.isChecked())
         w.mode.setCurrentText("只提取字幕")
-        w.prefer.setChecked(False)
+        w.subtitle_source.ocr.click()
         w.area.setCurrentIndex(1)
         w.a.selected.emit(self.a)
         self.wait(lambda: w.a.duration)
@@ -324,7 +324,7 @@ class MigrationUiTest(unittest.TestCase):
         q.remove.click()
         q.edit.click()
         self.wait(lambda: w.a.duration and not w.restoring)
-        w.prefer.setChecked(True)
+        self.choose_embedded()
         w.enqueue.click()
         q.start.click()
         self.wait(lambda: not w.job)
@@ -503,12 +503,13 @@ class MigrationUiTest(unittest.TestCase):
         w.mode.setCurrentText("只提取字幕")
         w.extract_format.setCurrentText("ASS")
         w.a.selected.emit(self.a)
+        self.choose_embedded()
         self.wait(lambda: w.a.duration)
         w.enqueue.click()
         first = q.current
         self.assertEqual(first.plan.output.name, "A.ass")
         q.edit.click()
-        self.wait(lambda: w.a.duration)
+        self.wait(lambda: w.a.duration and not w.restoring)
         self.assertTrue(w.enqueue.isEnabled())
         w.enqueue.click()
         q.back.click()
@@ -647,6 +648,168 @@ class MigrationUiTest(unittest.TestCase):
         self.addCleanup(self.w.shutdown)
         return self.w
 
+    def make_multitrack(self):
+        source = self.folder/"多轨.mkv"
+        sub = self.folder/"alternate.srt"
+        sub.write_text("1\n00:00:00,800 --> 00:00:01,900\nSecond track\n", encoding="utf-8")
+        ffmpeg("-i", self.a, "-i", sub, "-i", self.srt,
+               "-map", "0:v", "-map", "0:s", "-map", "1:s", "-map", "2:s",
+               "-c:v", "copy", "-c:s", "srt", "-c:s:1", "ass",
+               "-metadata:s:s:0", "language=jpn", "-metadata:s:s:0", "title=Skip",
+               "-metadata:s:s:1", "language=eng", "-metadata:s:s:1", "title=English",
+               "-metadata:s:s:2", "language=zho", "-metadata:s:s:2", "title=简体", source)
+        return source
+
+    def choose_embedded(self):
+        picker = self.w.subtitle_source
+        self.wait(lambda: self.w.a.duration and picker.probe is None)
+        picker.embedded.click()
+        self.assertEqual(len(picker.selected()), 1)
+
+    def choose_two(self):
+        from PySide6.QtCore import Qt
+        w = self.w
+        w.a.selected.emit(self.make_multitrack())
+        picker = w.subtitle_source
+        self.wait(lambda: w.a.duration and picker.probe is None)
+        self.assertEqual(picker.tracks.count(), 3)
+        self.assertTrue(picker.ocr.isChecked())
+        picker.embedded.click()
+        self.assertTrue(w.ocr_options.isHidden())
+        self.assertTrue(w.a.picture.box.isHidden())
+        self.assertFalse(w.enqueue.isEnabled())
+        for i in (1, 2):
+            picker.tracks.item(i).setCheckState(Qt.Checked)
+        self.assertEqual([t.language for t in picker.selected()], ["eng", "zho"])
+        self.assertEqual([t.title for t in picker.selected()], ["English", "简体"])
+
+    def test_embedded_queue_restores_selected_tracks_and_muxes_only_those(self):
+        w = self.w
+        self.choose_two()
+        w.b.selected.emit(self.b)
+        self.wait(lambda: w.b.duration)
+        w._browse(1000)
+        w._scrub_b(1250)
+        w.ratings[0].click()
+        w.keep.setChecked(True)
+        w.enqueue.click()
+        plan = w.queue.current.plan
+        self.assertEqual(len(plan.embedded), 2)
+        self.assertFalse(plan.area)
+        self.assertIn("English", w.queue.detail.text())
+        w = self.reopen()
+        w.queue.edit.click()
+        self.wait(lambda: not w.restoring and w.subtitle_source.probe is None)
+        self.assertEqual(w.subtitle_source.selected(), plan.embedded)
+        self.assertTrue(w.enqueue.isEnabled(), w.start.toolTip())
+        w.enqueue.click()
+        with patch.object(media, "_run_ocr", side_effect=AssertionError("不应执行 OCR")), \
+                patch.object(media, "mux", side_effect=ValueError("模拟停止")):
+            w.queue.start.click()
+            self.wait(lambda: not w.job)
+        self.assertIn("模拟停止", w.queue.current.detail)
+        w.queue.retry.click()
+        w = self.reopen()
+        with patch.object(media, "extract", side_effect=AssertionError("应恢复两轨校时结果")):
+            w.queue.start.click()
+            self.wait(lambda: not w.job)
+        item = w.queue.current
+        self.assertEqual(item.state, "已完成", item.detail)
+        tracks, _ = media.parse_subtitles(media._run(["-i", item.result], noop, probe=True))
+        self.assertEqual([(t.language, t.title) for t in tracks], [("eng", "English"), ("zho", "简体")])
+        for ext, ms, text in [(".srt", 1050, "Second track"), (".track2.srt", 550, "测试字幕")]:
+            sub = read_srt(item.result.with_suffix(ext))[0]
+            self.assertEqual((sub.start.ordinal, sub.text), (ms, text))
+
+    def test_embedded_mixed_mkv_and_changed_tracks(self):
+        source = self.make_multitrack()
+        tracks, _ = media.parse_subtitles(media._run(["-i", source], noop, probe=True))
+        chosen = tracks[1:]
+        raw = media.extract(source, self.folder/"source.srt", "ch", (), False, noop, noop,
+                            preserve_ass=True, tracks=chosen)
+        self.assertEqual([path.suffix for path in raw], [".ass", ".srt"])
+        result = media.mux(self.b, raw, self.folder/"mix.mkv", 4000, "ch", True, False,
+                           noop, noop, embedded=chosen)
+        log = media._run(["-i", result], noop, probe=True)
+        self.assertEqual(media.parse_subtitles(log)[0], tuple(
+            media.SubtitleTrack(i, t.codec, t.language, t.title) for i, t in enumerate(chosen, 1)))
+        flags = ["(default)" in line for line in log.splitlines() if "Subtitle:" in line]
+        self.assertEqual(flags, [True, False])
+        with patch.object(media, "_run_ocr", side_effect=AssertionError("不能切换成 OCR")):
+            with self.assertRaisesRegex(ValueError, "字幕轨道已变化"):
+                media.extract(result, self.folder/"wrong.srt", "ch", (), False, noop, noop, tracks=chosen)
+
+    def test_embedded_picture_tracks_and_legacy_queue(self):
+        from backend.migration.storage import Entry
+        import json
+        log = """  Stream #0:2(jpn): Subtitle: hdmv_pgs_subtitle
+  Stream #0:4[0x5](eng): Subtitle: mov_text (tx3g)
+    Metadata:
+      handler_name    : English SDH
+  Stream #0:5: Subtitle: dvd_subtitle"""
+        tracks, images = media.parse_subtitles(log)
+        self.assertEqual(images, 2)
+        self.assertEqual(tracks, (media.SubtitleTrack(4, "mov_text", "eng", "English SDH"),))
+        w = self.w
+        w.subtitle_source._populate((), images, "")
+        self.assertTrue(w.subtitle_source.embedded.isHidden())
+        self.assertIn("图片", w.subtitle_source.hint.text())
+        w.mode.setCurrentText("只提取字幕")
+        w.a.selected.emit(self.make_multitrack())
+        self.wait(lambda: w.a.duration and w.subtitle_source.probe is None)
+        self.assertTrue(w.subtitle_source.ocr.isChecked())
+        plan = w._plan()
+        self.assertFalse(plan.prefer or plan.embedded)
+        old = json.loads(json.dumps(Entry("old", plan, "等待中", "", None).encode(), default=str))
+        old["plan"].pop("embedded")
+        old["plan"]["prefer"] = True
+        legacy = Entry.decode(old).plan
+        path, _ = legacy.execute(noop, noop)
+        self.assertEqual(read_srt(path)[0].text, "测试字幕")
+        w.subtitle_source.load(legacy.source, legacy)
+        self.wait(lambda: w.subtitle_source.probe is None)
+        self.assertEqual([t.title for t in w.subtitle_source.selected()], ["Skip"])
+        w.subtitle_source.ocr.click()
+        self.assertFalse(w._plan().embedded)
+        self.assertFalse(w.ocr_options.isHidden())
+
+    def test_embedded_extract_and_no_tracks(self):
+        w = self.w
+        w.mode.setCurrentText("只提取字幕")
+        self.choose_two()
+        w.txt.setChecked(True)
+        w.enqueue.click()
+        w.queue.start.click()
+        self.wait(lambda: not w.job)
+        item = w.queue.current
+        self.assertEqual(item.state, "已完成", item.detail)
+        self.assertEqual(read_srt(item.result)[0].text, "Second track")
+        self.assertEqual(item.result.with_suffix(".track2.txt").read_text().strip(), "测试字幕")
+        w.queue.back.click()
+        w.a.selected.emit(self.a)
+        w.a.selected.emit(self.b)
+        self.wait(lambda: w.a.duration and w.subtitle_source.probe is None)
+        self.assertTrue(w.subtitle_source.embedded.isHidden())
+        self.assertTrue(w.subtitle_source.ocr.isChecked())
+        self.assertEqual(w.subtitle_source.tracks.count(), 0)
+
+    def test_manual_multitrack(self):
+        w = self.w
+        w.mode.setCurrentText("分步执行")
+        self.choose_two()
+        w.b.selected.emit(self.b)
+        self.wait(lambda: w.b.duration)
+        w.ratings[0].click()
+        w.start.click()
+        for step in w.steps:
+            self.assertTrue(step.isEnabled(), w.note.text())
+            step.click()
+            self.wait(lambda: not w.job)
+        self.assertEqual(len(w.raw), 2)
+        self.assertEqual(len(w.synced), 2)
+        self.assertTrue(w.result, w.note.text())
+        self.assertEqual(sum(k == "Subtitle" for k, _ in media._tracks(w.result, noop)), 2)
+
     def test_saved_queue_edit_reorder_and_remove(self):
         w, q = self.w, self.w.queue
         w.styles.background.setChecked(True)
@@ -709,7 +872,7 @@ class MigrationUiTest(unittest.TestCase):
         w.a.selected.emit(self.a)
         w.b.selected.emit(self.b)
         self.wait(lambda: w.a.duration and w.b.duration)
-        w.prefer.setChecked(True)
+        self.choose_embedded()
         w.keep.setChecked(True)
         w._browse(1000)
         w._scrub_b(1250)
@@ -759,7 +922,7 @@ os._exit(73)
         w.a.selected.emit(self.a)
         w.b.selected.emit(self.b)
         self.wait(lambda: w.a.duration and w.b.duration)
-        w.prefer.setChecked(True)
+        self.choose_embedded()
         w.ratings[0].click()
         w.enqueue.click()
         with patch("backend.migration.queue.align", side_effect=ValueError("校时中断")):
@@ -830,6 +993,7 @@ os._exit(73)
         q.back.click()
         w.mode.setCurrentText("只提取字幕")
         w.a.selected.emit(self.a)
+        self.choose_embedded()
         self.wait(lambda: w.a.duration)
         self.assertIn("2 项", w.start.text())
         w.start.click()
@@ -844,6 +1008,7 @@ os._exit(73)
         self.assertEqual(w.mode.currentText(), "完整迁移")
         w.mode.setCurrentText("只提取字幕")
         w.a.selected.emit(self.a)
+        self.choose_embedded()
         self.wait(lambda: w.a.duration)
         self.assertEqual(w.start.text(), "加入并开始队列")
         w.start.click()
@@ -936,7 +1101,7 @@ os._exit(73)
         self.assertEqual(w.mode.currentText(), "完整迁移")
         self.assertEqual(w.language.currentData(), "en")
         self.assertEqual(w.ocr_mode.currentData(), "accurate")
-        self.assertTrue(w.txt.isChecked() and w.default.isChecked() and w.prefer.isChecked())
+        self.assertTrue(w.txt.isChecked() and w.default.isChecked() and w.subtitle_source.ocr.isChecked())
         self.assertFalse(w.keep.isChecked() or w.styles.keep_ass.isChecked() or w.bilingual.isChecked())
         self.assertEqual(w.styles.value, SubtitleStyle())
         self.assertEqual(w.lower_styles.value, SubtitleStyle())
@@ -963,6 +1128,7 @@ os._exit(73)
         w.keep.setChecked(True)
         with patch("ui.migration_interface.scan", wraps=scan) as match:
             w.a.selected.emit(self.a)
+            self.choose_embedded()
             w.b.selected.emit(self.b)
             self.wait(lambda: w.a.duration and w.b.duration)
             self.assertEqual(w.rail.duration, w.a.duration)
@@ -1026,6 +1192,7 @@ os._exit(73)
         w, q = self.w, self.w.queue
         w.keep.setChecked(True)
         w.a.selected.emit(self.a)
+        self.choose_embedded()
         w.b.selected.emit(self.b)
         self.wait(lambda: w.a.duration and w.b.duration)
         w.rail.points = [Point(0, 100), Point(3000, 3100, Status.MATCH)]
@@ -1081,6 +1248,62 @@ os._exit(73)
         q.back.click()
         self.assertEqual(w.basename.text(), "尚未确认")
 
+    def test_output_permission_pauses_before_extraction_and_can_resume(self):
+        w, q = self.w, self.w.queue
+        w.a.selected.emit(self.a)
+        self.choose_embedded()
+        w.b.selected.emit(self.b)
+        self.wait(lambda: w.b.duration)
+        w.ratings[0].click()
+        w.enqueue.click()
+        first = q.current
+        second = self.queue_srt("后续任务")
+        with patch.object(media, "check_output_directory",
+                          side_effect=media.OutputAccessError("输出目录未授权")) as probe, \
+                patch.object(media, "extract") as extract:
+            q.start.click()
+            self.wait(lambda: not w.job)
+            self.assertEqual(probe.call_count, 1)
+            self.assertEqual(probe.call_args.args[0], first.plan.output.parent)
+            self.assertTrue(probe.call_args.kwargs["video"])
+            extract.assert_not_called()
+        self.assertEqual([first.state, second.state], ["等待中", "等待中"])
+        self.assertIn("输出目录未授权", first.detail)
+        self.assertIn("暂停", w.note.text())
+        q.start.click()
+        self.wait(lambda: not w.job)
+        self.assertEqual([first.state, second.state], ["已完成", "已完成"])
+
+    def test_manual_output_permission_checked_before_ocr(self):
+        w = self.w
+        w.mode.setCurrentText("分步执行")
+        w.a.selected.emit(self.a)
+        self.wait(lambda: w.a.duration and w.subtitle_source.probe is None)
+        with patch.object(media, "check_output_directory",
+                          side_effect=media.OutputAccessError("输出目录未授权")), \
+                patch.object(media, "extract") as extract:
+            w.steps[0].click()
+            self.wait(lambda: not w.job)
+            extract.assert_not_called()
+        self.assertIn("输出目录未授权", w.note.text())
+        self.assertTrue(w.steps[0].isEnabled())
+
+    def test_output_check_only_touches_temporary_file(self):
+        before = set(self.folder.iterdir())
+        with patch.object(media.sys, "platform", "darwin"):
+            media.check_output_directory(self.folder, noop, noop)
+            media.check_output_directory(self.folder, noop, noop, video=True)
+            with patch.object(media.os, "open", side_effect=PermissionError) as opened:
+                with self.assertRaises(media.OutputAccessError):
+                    media.check_output_directory(self.folder, noop, noop, video=True)
+                self.assertEqual(opened.call_args.args[0], self.folder)
+            with patch.object(media.tempfile, "NamedTemporaryFile", side_effect=PermissionError):
+                with self.assertRaisesRegex(media.OutputAccessError, "文件与文件夹"):
+                    media.check_output_directory(self.folder, noop, noop)
+            with patch("builtins.open", side_effect=PermissionError):
+                with self.assertRaises(media.OutputAccessError):
+                    media.check_output_directory(self.folder, noop, noop)
+        self.assertEqual(set(self.folder.iterdir()), before)
 
     def hold_first_export(self):
         from threading import Event
@@ -1119,6 +1342,7 @@ os._exit(73)
         self.assertTrue(w.cancel.isHidden())
         w.mode.setCurrentText("只提取字幕")
         w.a.selected.emit(self.a)
+        self.choose_embedded()
         self.wait(lambda: w.a.duration)
         self.assertTrue(w.play.isEnabled())
         w.basename.setText("第三项")
@@ -1175,6 +1399,8 @@ os._exit(73)
         q.back.click()
         other = self.folder/"另一段.mp4"
         shutil.copyfile(self.a, other)
+        w.a.selected.emit(self.a)
+        self.choose_embedded()
         w._batch_files([self.a, other])
         self.assertEqual([t.state for t in q.items], ["执行中", "等待中", "等待中"])
         release.set()
@@ -1190,6 +1416,7 @@ os._exit(73)
         release, runs = self.hold_first_export()
         q.back.click()
         w.a.selected.emit(self.a)
+        self.choose_embedded()
         w.b.selected.emit(self.b)
         self.wait(lambda: w.a.duration and w.b.duration)
 
@@ -1438,6 +1665,7 @@ os._exit(73)
         self.assertFalse(w.locked)
         self.assertIsNone(w.raw)
         w.mode.setCurrentIndex(1)
+        self.choose_embedded()
         w._browse(1800)
         w.add.click()
         self.assertFalse(w.start.isEnabled())

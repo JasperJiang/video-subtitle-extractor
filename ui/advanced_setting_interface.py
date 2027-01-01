@@ -1,27 +1,16 @@
-"""
-@desc: 高级设置页面
-"""
-
-import sys
-
+"""Windows 和 Linux 传统界面的设置与更新入口。"""
 from PySide6 import QtWidgets, QtCore, QtGui
 from PySide6.QtWidgets import QFileDialog
-from qfluentwidgets import (ScrollArea, ExpandLayout, CardWidget, SubtitleLabel,
-                           FluentIcon, NavigationWidget, NavigationItemPosition,
-                           SettingCardGroup, RangeSettingCard, SwitchSettingCard,
-                           HyperlinkCard, PrimaryPushSettingCard, ComboBoxSettingCard, PushSettingCard,
-                           MessageBox)
-from backend.branding import MAC_APP_NAME
-from backend.config import config, tr, VERSION, PROJECT_HOME_URL, PROJECT_ISSUES_URL, PROJECT_RELEASES_URL
+from qfluentwidgets import (ScrollArea, ExpandLayout, FluentIcon, SettingCardGroup, RangeSettingCard,
+                            SwitchSettingCard, HyperlinkCard, PrimaryPushSettingCard, ComboBoxSettingCard,
+                            PushSettingCard, MessageBox)
+from backend.config import config, tr, VERSION
+from backend.branding import PROJECT_HOME_URL, PROJECT_ISSUES_URL, PROJECT_RELEASES_URL
 from backend.tools.version_service import VersionService
 from backend.tools.concurrent import TaskExecutor
 from backend.tools.constant import VideoSubFinderDecoder
 
 class AdvancedSettingInterface(ScrollArea):
-    """高级设置页面"""
-    
-    update_requested = QtCore.Signal()
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.version_manager = VersionService()
@@ -47,8 +36,6 @@ class AdvancedSettingInterface(ScrollArea):
         self.setup_layout()
 
     def setup_layout(self):
-        self.advanced_group.addSettingCard(self.rec_batch_number)
-        self.advanced_group.addSettingCard(self.max_batch_size)
         self.advanced_group.addSettingCard(self.subtitle_area)
         self.advanced_group.addSettingCard(self.extract_frequency)
         self.advanced_group.addSettingCard(self.tolerant_pixel_y)
@@ -58,18 +45,13 @@ class AdvancedSettingInterface(ScrollArea):
         self.advanced_group.addSettingCard(self.threshold_text_similarity)
         self.advanced_group.addSettingCard(self.drop_score)
         self.advanced_group.addSettingCard(self.subtitle_area_deviation_rate)
-        if sys.platform != "darwin":
-            self.advanced_group.addSettingCard(self.save_directory)
-            self.advanced_group.addSettingCard(self.check_update_on_startup)
-        else:
-            self.save_directory.hide()
-            self.check_update_on_startup.hide()
+        self.advanced_group.addSettingCard(self.save_directory)
+        self.advanced_group.addSettingCard(self.check_update_on_startup)
         self.expandLayout.addWidget(self.advanced_group)
 
         self.video_sub_finder_group.addSettingCard(self.video_sub_finder_cpu_cores)
         self.video_sub_finder_group.addSettingCard(self.video_sub_finder_decoder)
-        if sys.platform != "darwin":
-            self.expandLayout.addWidget(self.video_sub_finder_group)
+        self.expandLayout.addWidget(self.video_sub_finder_group)
 
         self.dev_group.addSettingCard(self.debug_ocr_loss)
         self.dev_group.addSettingCard(self.debug_no_delete_cache)
@@ -77,7 +59,7 @@ class AdvancedSettingInterface(ScrollArea):
         self.expandLayout.addWidget(self.dev_group)
 
         self.about_group.addSettingCard(self.feedback)
-        self.about_group.addSettingCard(self.copyright)
+        self.about_group.addSettingCard(self.version_card)
         self.about_group.addSettingCard(self.project_link)
         self.expandLayout.addWidget(self.about_group)
        
@@ -95,22 +77,6 @@ class AdvancedSettingInterface(ScrollArea):
         # 关于设置组  
         self.about_group = SettingCardGroup(tr["Setting"]["AboutSetting"], self.scrollWidget)
         
-        # 每张图中同时识别的文本框数量
-        self.rec_batch_number = RangeSettingCard(
-            configItem=config.recBatchNumber,
-            icon=FluentIcon.SEARCH,
-            title=tr["Setting"]["RecBatchNumber"],
-            content=tr["Setting"]["RecBatchNumberDesc"],
-            parent=self.advanced_group
-        )
-        # DB算法每个batch识别多少张
-        self.max_batch_size = RangeSettingCard(
-            configItem=config.maxBatchSize,
-            icon=FluentIcon.SEARCH_MIRROR,
-            title=tr["Setting"]["MaxBatchSize"],
-            content=tr["Setting"]["MaxBatchSizeDesc"],
-            parent=self.advanced_group
-        )
         # 字幕出现区域
         self.subtitle_area = ComboBoxSettingCard(
             configItem=config.subtitleArea,
@@ -252,21 +218,21 @@ class AdvancedSettingInterface(ScrollArea):
         self.feedback.clicked.connect(lambda: QtGui.QDesktopServices.openUrl(
             QtCore.QUrl(PROJECT_ISSUES_URL)
         ))
-        # 添加版权信息
-        self.copyright = PrimaryPushSettingCard(
-            text=tr["Setting"]["CopyrightButton"],
+        # 版本信息
+        self.version_card = PrimaryPushSettingCard(
+            text=tr["Setting"]["VersionButton"],
             icon=FluentIcon.MAIL,
-            title=tr["Setting"]["CopyrightTitle"],
-            content=tr["Setting"]["CopyrightDesc"].format(VERSION),
+            title=tr["Setting"]["VersionTitle"],
+            content=tr["Setting"]["VersionDesc"].format(VERSION),
             parent=self.about_group
         )
-        self.copyright.clicked.connect(lambda: self.check_update())
+        self.version_card.clicked.connect(lambda: self.check_update())
         # 添加项目链接
         self.project_link = HyperlinkCard(
             url=PROJECT_HOME_URL,
             text=PROJECT_HOME_URL,
             icon=FluentIcon.GITHUB,
-            title=MAC_APP_NAME if sys.platform == "darwin" else tr["Setting"]["ProjectLinkTitle"],
+            title=tr["Setting"]["ProjectLinkTitle"],
             content=tr["Setting"]["ProjectLinkDesc"],
             parent=self.about_group
         )
@@ -290,9 +256,6 @@ class AdvancedSettingInterface(ScrollArea):
         ignore: bool
             ignore message box when no updates are available
         """
-        if sys.platform == "darwin":
-            self.update_requested.emit()
-            return
         TaskExecutor.runTask(self.version_manager.has_new_version).then(
             lambda success: self.on_version_info_fetched(success, ignore))
 
@@ -300,7 +263,7 @@ class AdvancedSettingInterface(ScrollArea):
         if success:
             self.show_message_box(
                 tr["Setting"]["UpdatesAvailableTitle"],
-                tr["Setting"]["UpdatesAvailableDesc"].format(self.version_manager.lastest_version),
+                tr["Setting"]["UpdatesAvailableDesc"].format(self.version_manager.latest_version),
                 True,
                 lambda: QtGui.QDesktopServices.openUrl(
                     QtCore.QUrl(PROJECT_RELEASES_URL)

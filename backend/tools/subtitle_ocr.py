@@ -5,7 +5,7 @@ from multiprocessing import Queue, Process
 import cv2
 from PIL import ImageFont, ImageDraw, Image
 from tqdm import tqdm
-from backend.tools.ocr import OcrRecogniser, get_coordinates
+from backend.tools.ocr_common import get_coordinates, make_recogniser
 from backend.tools.constant import SubtitleArea
 from backend.tools import constant
 from threading import Thread
@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import shutil
 import numpy as np
 from collections import namedtuple
+from functools import lru_cache
 from backend.config import tr
 
 
@@ -32,7 +33,7 @@ def extract_subtitles(data, text_recogniser, img, raw_subtitles,
     # 获取文本坐标
     coordinates = get_coordinates(dt_box)
     # 将结果写入txt文本中
-    if options.REC_CHAR_TYPE == 'en':
+    if options.REC_CHAR_TYPE == 'en' and len(getattr(options, 'LANGUAGES', ())) <= 1:
         # 如果识别语言为英文，则去除中文
         text_res = [(re.sub('[\u4e00-\u9fa5]', '', res[0]), res[1]) for res in rec_res]
     else:
@@ -66,7 +67,7 @@ def extract_subtitles(data, text_recogniser, img, raw_subtitles,
                 overflow_area_rate = ((sub_area_size + coord_area - inter_area) / sub_area_size) - 1
                 # 如果越界比例低于设定阈值且该行文本识别的置信度高于设定阈值
                 not_overflow = overflow_area_rate <= options.SUB_AREA_DEVIATION_RATE
-                confident = prob > options.DROP_SCORE
+                confident = options.DROP_SCORE is None or prob > options.DROP_SCORE
                 if not_overflow and confident:
                     # 保留该帧
                     selected = True
@@ -110,7 +111,11 @@ def dump_debug_info(options, line, img, loss_list, ocr_loss_debug_path, sub_area
 
 
 FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'NotoSansCJK-Bold.otf')
-FONT = ImageFont.truetype(FONT_PATH, 20)
+
+
+@lru_cache(maxsize=1)
+def debug_font():
+    return ImageFont.truetype(FONT_PATH, 20)
 
 
 def paint_chinese_opencv(im, chinese, pos, color):
@@ -118,7 +123,7 @@ def paint_chinese_opencv(im, chinese, pos, color):
     fill_color = color  # (color[2], color[1], color[0])
     position = pos
     draw = ImageDraw.Draw(img_pil)
-    draw.text(position, chinese, font=FONT, fill=fill_color)
+    draw.text(position, chinese, font=debug_font(), fill=fill_color)
     img = np.array(img_pil)
     return img
 
@@ -138,9 +143,10 @@ def ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, option
     config.language.value = options.REC_CHAR_TYPE
     config.mode.value = options.MODE
     profile = getattr(options, "PROFILE", None)
-    text_recogniser = OcrRecogniser(area=sub_area if profile else None,
-                                    cpu_threads=profile.ocr if profile else None)
-    text_recogniser.hardware_accelerator = options.HARDWARD_ACCELERATOR
+    engine = getattr(options, "OCR_ENGINE", "paddle")
+    text_recogniser = make_recogniser(engine, getattr(options, "LANGUAGES", (config.language.value,)),
+                                      sub_area if profile or engine == "vision" else None,
+                                      profile, options.HARDWARD_ACCELERATOR)
     # 丢失字幕的存储路径
     ocr_loss_debug_path = os.path.join(os.path.abspath(os.path.splitext(video_path)[0]), 'loss')
     # 删除之前的缓存垃圾
@@ -155,7 +161,10 @@ def ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, option
     try:
         while True:
             try:
-                frame_no, frame, dt_box, rec_res = ocr_queue.get(block=True)
+                item = ocr_queue.get(block=True)
+                if isinstance(item, Exception):
+                    raise item
+                frame_no, frame, dt_box, rec_res = item
                 if frame_no == -1:
                     # frame 是生产者统计的总帧数
                     total_tasks = frame if frame is not None else processed_count
@@ -173,10 +182,9 @@ def ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, option
                         progress_queue.put((-3, data_jpg.tobytes()))
                 processed_count += 1
                 progress_queue.put((frame_no, processed_count))
-            except Exception as e:
-                print(e)
+            except Exception:
                 progress_queue.put(-1)
-                break
+                raise
     finally:
         with open(raw_subtitle_path, mode='w+', encoding='utf-8') as raw_subtitle_file:
             for line in raw_subtitles:
@@ -192,13 +200,14 @@ def ocr_task_producer(ocr_queue, task_queue, progress_queue, video_path, use_sel
     :param video_path
     :param use_selection: 由识别器按原视频坐标裁剪选区
     """
-    cap = cv2.VideoCapture(video_path)
+    cap = None
     tbar = None
     frame_count = 0
     while True:
         try:
             # 从任务队列中提取任务信息
-            total_frame_count, current_frame_no, dt_box, rec_res, total_ms, default_subtitle_area = task_queue.get(block=True)
+            task = task_queue.get(block=True)
+            total_frame_count, current_frame_no, dt_box, rec_res, total_ms, default_subtitle_area = task[:6]
             if tbar is None:
                 tbar = tqdm(total=round(total_frame_count), position=1)
             # current_frame 等于-1说明所有视频帧已经读完
@@ -211,16 +220,23 @@ def ocr_task_producer(ocr_queue, task_queue, progress_queue, video_path, use_sel
                 tbar.update(tbar.total - tbar.n)
                 break
             tbar.update(round(current_frame_no - tbar.n))
-            # 设置当前视频帧
-            # 如果total_ms不为空，则使用了VSF提取字幕
-            if total_ms is not None:
-                cap.set(cv2.CAP_PROP_POS_MSEC, total_ms)
-            else:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame_no - 1)
-            # 读取视频帧
-            ret, frame = cap.read()
-            # 如果读取成功
-            if ret:
+            frame = None
+            if len(task) == 7 and task[6] is not None:
+                from backend.tools.mac_video import read_frame
+                path, shape = task[6]
+                frame = read_frame(path, shape)
+            if frame is None:
+                # 未命中、损坏或非共享解码路径，仍按原视频的时间点精确取帧。
+                if cap is None:
+                    cap = cv2.VideoCapture(video_path)
+                if total_ms is not None:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, total_ms)
+                else:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, current_frame_no - 1)
+                ret, frame = cap.read()
+                if not ret and len(task) == 7:
+                    raise RuntimeError(f"无法读取字幕画面（{total_ms} ms）")
+            if frame is not None:
                 frame_count += 1
                 # 根据默认字幕位置，则对视频帧进行裁剪，裁剪后处理
                 if not use_selection and default_subtitle_area is not None:
@@ -228,9 +244,10 @@ def ocr_task_producer(ocr_queue, task_queue, progress_queue, video_path, use_sel
                 # print(f"current_frame_no: {current_frame_no}")
                 ocr_queue.put((current_frame_no, frame, dt_box, rec_res))
         except Exception as e:
-            print(e)
+            ocr_queue.put(e)
             break
-    cap.release()
+    if cap is not None:
+        cap.release()
 
 
 def subtitle_extract_handler(task_queue, progress_queue, video_path, raw_subtitle_path, sub_area, options):
@@ -253,17 +270,15 @@ def subtitle_extract_handler(task_queue, progress_queue, video_path, raw_subtitl
     ocr_event_producer_thread = Thread(target=ocr_task_producer,
                                        args=(ocr_queue, task_queue, progress_queue, video_path, bool(profile and sub_area)),
                                        daemon=True)
-    # 创建一个OCR事件消费者提取线程
-    ocr_event_consumer_thread = Thread(target=ocr_task_consumer,
-                                       args=(ocr_queue, raw_subtitle_path, sub_area, video_path, options, progress_queue,),
-                                       daemon=True)
-    # 开启消费者线程
+    # 在工作进程的主线程识别。失败时不等待可能阻塞在满队列上的预读线程。
     ocr_event_producer_thread.start()
-    # 开启生产者线程
-    ocr_event_consumer_thread.start()
-    # join方法让主线程任务结束之后，进入阻塞状态，一直等待其他的子线程执行结束之后，主线程再终止
+    try:
+        ocr_task_consumer(ocr_queue, raw_subtitle_path, sub_area, video_path, options, progress_queue)
+    except Exception as exc:
+        with open(str(raw_subtitle_path) + ".error", "w", encoding="utf-8") as out:
+            out.write(str(exc) or type(exc).__name__)
+        raise
     ocr_event_producer_thread.join()
-    ocr_event_consumer_thread.join()
 
 
 def async_start(video_path, raw_subtitle_path, sub_area, options):

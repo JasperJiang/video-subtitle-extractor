@@ -2,7 +2,6 @@
 from pathlib import Path
 import plistlib
 import re
-from runpy import run_path
 import shutil
 import subprocess
 import sys
@@ -11,9 +10,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 BASE = Path(sys.base_prefix)
 LIB = "libpython3.12.dylib"
-BRAND = run_path(str(ROOT / "backend/branding.py"))
-NAME = BRAND["MAC_APP_NAME"]
-ID = BRAND["APP_ID"]
+sys.path.insert(0, str(ROOT))
+from backend.branding import APP_ID as ID, MAC_APP_ICON, MAC_APP_NAME as NAME
+from backend.mac_install import swap
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from bundle_privacy import verify_bundle
 
 
 def run(*args):
@@ -46,13 +47,15 @@ def build(dest):
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store", "*.log",
                                     "QtWebEngine*", "linux", "windows", "home_interface.py",
                                     "timeline_sync_interface.py", "fluent_window.py",
-                                    "video_display_component.py", "task_list_component.py")
+                                    "component", "icon", "setting_interface.py", "advanced_setting_interface.py",
+                                    "version_service.py", "concurrent", "makedist.py", "NotoSansCJK-Bold.otf",
+                                    "subtitle_extractor_remote_call.py", "python_runner.py", "*.bat")
     for folder in ("backend", "ui"):
         shutil.copytree(ROOT / folder, app / folder, ignore=ignore)
-    for name in ("gui.py", "LICENSE"):
+    for name in ("gui.py", "LICENSE", "NOTICE"):
         shutil.copy2(ROOT / name, app)
     (app / "design").mkdir()
-    icon = ROOT / "design" / BRAND["MAC_APP_ICON"]
+    icon = ROOT / "design" / MAC_APP_ICON
     shutil.copy2(icon, app / "design")
     with tempfile.TemporaryDirectory() as tmp:
         icons = Path(tmp) / "App.iconset"
@@ -72,6 +75,8 @@ def build(dest):
                     CFBundleVersion=build_number[1], CFBundleShortVersionString=version[1],
                     NSHighResolutionCapable=True, NSPrincipalClass="NSApplication",
                     LSApplicationCategoryType="public.app-category.video")
+    for location in ("Downloads", "Desktop", "Documents"):
+        metadata[f"NS{location}FolderUsageDescription"] = "用于读取所选视频和字幕，在输出目录生成并校验导出文件。"
     (contents / "Info.plist").write_bytes(plistlib.dumps(metadata))
 
     (runtime / "bin").mkdir(parents=True)
@@ -86,20 +91,48 @@ def build(dest):
         BASE / "lib" / LIB, "-headerpad_max_install_names", "-o", binary)
     run("install_name_tool", "-change", BASE / "lib" / LIB,
         "@executable_path/../Resources/python/lib/" + LIB, binary)
-    run("codesign", "--force", "--sign", "-", "--timestamp=none", dest)
-    run("codesign", "--verify", "--strict", dest)
+    run("/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", dest)
+
+
+def existing_build(target):
+    """只允许替换本项目的应用，保留同名文件、链接和其他目录。"""
+    try:
+        stat = target.lstat()
+    except FileNotFoundError:
+        return None
+    contents = target / "Contents"
+    plist = contents / "Info.plist"
+    if target.is_symlink() or contents.is_symlink() or plist.is_symlink() or not plist.is_file():
+        raise ValueError(f"无法确认旧构建，已保留 {target}")
+    info = plistlib.loads(plist.read_bytes())
+    if info.get("CFBundleIdentifier") != ID or info.get("CFBundleExecutable") != NAME:
+        raise ValueError(f"应用标识不匹配，已保留 {target}")
+    return stat.st_dev, stat.st_ino
+
+
+def build_local(dist):
+    if dist.is_symlink():
+        raise ValueError(f"构建目录不能是符号链接 {dist}")
+    dist.mkdir(exist_ok=True)
+    target = dist / (NAME + ".app")
+    previous = existing_build(target)
+    with tempfile.TemporaryDirectory(prefix=".build-", dir=dist) as tmp:
+        bundle = Path(tmp) / target.name
+        build(bundle)
+        verify_bundle(bundle)
+        if existing_build(target) != previous:
+            raise RuntimeError(f"构建期间目标已变化，已取消替换 {target}")
+        if previous is None:
+            bundle.rename(target)
+        else:
+            # 同卷原子交换。成功后旧包位于临时目录内，退出时随目录清理。
+            swap(bundle, target)
+    return target
 
 
 if __name__ == "__main__":
     if sys.platform != "darwin" or sys.version_info[:2] != (3, 12) or sys.prefix == sys.base_prefix:
         sys.exit("Use .venv/bin/python with uv CPython 3.12 on macOS.")
-    dist = ROOT / "dist"
-    dist.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dist) as tmp:
-        bundle = Path(tmp) / (NAME + ".app")
-        build(bundle)
-        target = dist / bundle.name
-        if target.exists():
-            sys.exit(f"Move the previous build first: {target}")
-        bundle.rename(target)
-        print(target)
+    if len(sys.argv) != 1:
+        sys.exit("此构建只支持无个人证书的 ad hoc 签名，无需传入参数。")
+    print(build_local(ROOT / "dist"))

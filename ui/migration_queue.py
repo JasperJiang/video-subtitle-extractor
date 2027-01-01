@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QHeaderView, QLabel, QSizePolicy, QTreeWidget, QT
 
 from ui.migration_preview import button, row
 from backend.config import config
+from backend.tools.ocr_common import ENGINES
 from backend.migration.bilingual import MODES
 from backend.migration.storage import Entry, QueueStore
 
@@ -267,7 +268,7 @@ class MigrationQueue(QWidget):
         count = 0
         for item in self._region_targets():
             item.configure(replace(item.plan, area=selected.area, area_index=selected.area_index,
-                                   prefer=False))
+                                   prefer=False, embedded=()))
             count += 1
         self._changed()
         self.detail.setText(f"已将选区应用到其他 {count} 项，将使用 OCR 识别。")
@@ -318,6 +319,12 @@ class MigrationQueue(QWidget):
                      else f"{plan.style.family} {plan.style.size}px")
             if plan.bilingual:
                 style = f"{MODES[plan.bilingual.mode]} · 上区 {plan.language} / 下区 {plan.bilingual.lower_language}"
+            if plan.embedded:
+                timing += " · 内封字幕 " + " / ".join(t.label for t in plan.embedded)
+            elif plan.prefer and not plan.bilingual and plan.source and not plan.subtitle:
+                timing += " · 优先内封字幕（旧任务）"
+            elif plan.source and not plan.subtitle:
+                timing += " · " + ENGINES.get(plan.ocr_engine, plan.ocr_engine)
             self.detail.setText(f"{timing} · {style} · {item.result or plan.output}"
                                 + ("\n" + item.detail if item.detail else ""))
         else:
@@ -343,13 +350,13 @@ class MigrationQueue(QWidget):
         self.refresh()
         return self.active
 
-    def complete(self, result, error, stopped):
+    def complete(self, result, error, stopped, *, output_blocked=False):
         item, self.active = self.active, None
         if result:
             path, skipped = result
             item.exported(path, f"已跳过 {skipped} 条字幕。" if skipped else "已导出。")
-        elif stopped:
-            item.finish("等待中", "已停止。继续时会检查可复用的字幕。")
+        elif stopped or output_blocked:
+            item.finish("等待中", error if output_blocked else "已停止。继续时会检查可复用的字幕。")
             self.recovered = True
         else:
             item.finish("失败", error)

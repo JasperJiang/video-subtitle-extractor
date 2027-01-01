@@ -1,5 +1,4 @@
 from backend.config import tr
-import paddle
 
 class HardwareAccelerator:
 
@@ -24,6 +23,7 @@ class HardwareAccelerator:
         self.check_onnx()
 
     def check_paddle(self):
+        import paddle
         # 如果paddlepaddle编译了gpu的版本
         if paddle.is_compiled_with_cuda():
         # 查看是否有可用的gpu

@@ -12,7 +12,7 @@ class Profile:
     nice: int
 
     def summary(self):
-        return f"{self.label} · 字幕定位 {self.finder} 线程 · OCR " + (
+        return f"{self.label} · 字幕定位 {self.finder} 线程 · PaddleOCR " + (
             f"{self.ocr} 线程" if self.ocr else "自动")
 
     def configure_worker(self):

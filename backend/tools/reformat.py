@@ -212,9 +212,3 @@ def execute(path, lang='en'):
         print(f"Critical error occurred while executing reformat.py: {str(e)}")
         print(traceback.format_exc())
         return False
-
-
-if __name__ == '__main__':
-    path = "/home/yao/Videos/null.srt"
-    execute(path)
-

@@ -1,24 +1,16 @@
 
 import os
-import sys
 from pathlib import Path
 from qfluentwidgets import (qconfig, ConfigItem, QConfig, OptionsValidator, BoolValidator, OptionsConfigItem, 
                             EnumSerializer, RangeValidator, RangeConfigItem, ConfigValidator)
-from backend.branding import APP_ID, MAC_REPOSITORY
+from backend.branding import APP_ID
 from backend.tools.constant import SubtitleArea, VideoSubFinderDecoder
 import configparser
 
 # 仅正式发布时变更 VERSION。调试构建可单独递增 BUILD_NUMBER。
 VERSION = "2.3"
-BUILD_NUMBER = 2301
+BUILD_NUMBER = 2305
 
-PROJECT_HOME_URL = "https://github.com/" + (MAC_REPOSITORY if sys.platform == "darwin" else "YaoFANGUK/video-subtitle-extractor")
-PROJECT_ISSUES_URL = PROJECT_HOME_URL + "/issues"
-PROJECT_RELEASES_URL = PROJECT_HOME_URL + "/releases"
-PROJECT_UPDATE_URLS = [
-    "https://api.github.com/repos/YaoFANGUK/video-subtitle-extractor/releases/latest",
-    "https://accelerate.xdow.net/api/repos/YaoFANGUK/video-subtitle-extractor/releases/latest",
-] 
 # 硬件加速选项开关
 HARDWARD_ACCELERATION_OPTION = True
 
@@ -55,16 +47,13 @@ class Config(QConfig):
     # 字幕语言设置
     language = OptionsConfigItem("Main", "Language", "ch", OptionsValidator([name for name in tr["Language"]]))
     # 识别模式设置
+    ocrEngine = OptionsConfigItem("Migration", "OcrEngine", "paddle", OptionsValidator(["paddle", "vision"]))
     mode = OptionsConfigItem("Main", "Mode", "fast",  OptionsValidator(["auto", "fast", "accurate"]))
     # 是否生成TXT文本字幕
     generateTxt = ConfigItem("Main", "GenerateTxt", False, BoolValidator())
     queueByDefault = ConfigItem("Migration", "QueueByDefault", True, BoolValidator())
     performanceMode = OptionsConfigItem("Migration", "PerformanceMode", "balanced",
                                         OptionsValidator(["eco", "balanced", "high"]))
-    # 每张图中同时识别6个文本框中的文本，GPU显存越大，该数值可以设置越大
-    recBatchNumber = RangeConfigItem("Main", "RecBatchNumber", 6, RangeValidator(1, 100))
-    # DB算法每个batch识别多少张，默认为10
-    maxBatchSize = RangeConfigItem("Main", "MaxBatchSize", 10, RangeValidator(1, 256))
     # 字幕出现区域
     subtitleArea = OptionsConfigItem("Main", "SubtitleArea", SubtitleArea.UNKNOWN, OptionsValidator(SubtitleArea), EnumSerializer(SubtitleArea))
     # 每一秒抓取多少帧进行OCR识别

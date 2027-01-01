@@ -17,6 +17,17 @@ UPPER, LOWER = "VSE_Upper", "VSE_Lower"
 DEFAULT_AREA = (.55, 1., 0., 1.)
 
 
+def recognition_passes(languages, engine):
+    """提取和预览共用同一组扫描。Vision 按语言优先级一次识别。"""
+    codes = tuple(dict.fromkeys(languages))
+    if engine == "vision":
+        return [codes]
+    if set(codes) <= {"ch", "chinese_cht", "japan", "en"}:
+        # Paddle 的通用模型只需一次。英文模式会过滤汉字。
+        return [(next((c for c in codes if c != "en"), "en"),)]
+    return [(code,) for code in codes]
+
+
 @dataclass(frozen=True)
 class Bilingual:
     mode: str
@@ -29,18 +40,16 @@ class Bilingual:
         if len(area) != 4 or not (0 <= area[0] < area[1] <= 1 and 0 <= area[2] < area[3] <= 1):
             raise ValueError("请选择覆盖两种语言的字幕范围。")
 
-    def extract(self, source, output, area, language, style, mode, report, check):
+    def extract(self, source, output, area, language, style, mode, report, check, *, ocr_engine="paddle"):
         from . import media
         self.validate(area)
         languages = language, self.lower_language
-        codes = list(dict.fromkeys(languages))
-        if set(codes) <= {"ch", "chinese_cht", "japan", "en"}:
-            # 通用模型只扫描一次。英文模式会过滤汉字，优先用另一种语言。
-            codes = [next((c for c in codes if c != "en"), "en")]
+        passes = recognition_passes(languages, ocr_engine)
         scans = []
         profile = current_profile()
         with TemporaryDirectory(dir=output.parent) as work:
-            for i, code in enumerate(codes):
+            for i, codes in enumerate(passes):
+                code = codes[0]
                 check()
                 path = Path(work)/f"ocr-{i}.json"
 
@@ -48,11 +57,12 @@ class Bilingual:
                     if value in (media.LOG, media.PREVIEW):
                         report(value, text)
                     else:
-                        pct = (100*i + value)//len(codes) if value >= 0 else -1
+                        pct = (100*i + value)//len(passes) if value >= 0 else -1
                         report(pct, f"双语 · {text}")
 
                 media.extract(source, path, code, area, False, progress, check,
-                              mode=mode, collect_boxes=True, profile=profile)
+                              mode=mode, collect_boxes=True, profile=profile,
+                              ocr_engine=ocr_engine, languages=codes)
                 scans.append(json.loads(path.read_text(encoding="utf-8")))
             check()
             report(99, "正在按语言和排版整理多行字幕")
@@ -86,15 +96,20 @@ class Bilingual:
         return self.lower_language if self.mode == "lower" else upper_language
 
 
-def save_boxes(raw_path, timestamps, output, area, frame_no):
-    """保留行的位置，等所有语言模型完成后再判断每条字幕的分界。"""
+def parse_boxes(lines, area):
     frames = {}
-    for raw in Path(raw_path).read_text(encoding="utf-8").splitlines():
+    for raw in lines:
         frame, box, text = raw.split("\t", 2)
         x1, x2, y1, y2 = map(int, re.findall(r"-?\d+", box))
         if (area.xmin <= (x1+x2)/2 <= area.xmax and area.ymin <= (y1+y2)/2 <= area.ymax
                 and text.strip() and y2 > y1):
             frames.setdefault(int(frame), []).append((x1, y1, y2, text.strip()))
+    return frames
+
+
+def save_boxes(raw_path, timestamps, output, area, frame_no):
+    """保留行的位置，等所有语言模型完成后再判断每条字幕的分界。"""
+    frames = parse_boxes(Path(raw_path).read_text(encoding="utf-8").splitlines(), area)
     cues = [(s.start.ordinal, s.end.ordinal, frames.get(frame_no(s.start.ordinal), [])) for s in timestamps]
     Path(output).write_text(json.dumps(cues, ensure_ascii=False), encoding="utf-8")
 

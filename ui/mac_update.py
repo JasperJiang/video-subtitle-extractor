@@ -78,7 +78,6 @@ class MacUpdater(QObject):
         self.timer.timeout.connect(self._install_when_idle)
         self.prefs.update_button.clicked.connect(self.check)
         self.prefs.cancel_update.clicked.connect(self.cancel)
-        self.prefs.advanced.update_requested.connect(self.check)
 
     def check(self, automatic=False):
         if self.closing:

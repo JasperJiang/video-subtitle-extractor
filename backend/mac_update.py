@@ -15,10 +15,8 @@ import requests
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from backend.branding import APP_ID, MAC_APP_NAME, MAC_REPOSITORY
+from backend.branding import APP_ID, MAC_APP_NAME, LATEST_RELEASE_API as LATEST, PROJECT_RELEASES_URL as RELEASES
 
-LATEST = f"https://api.github.com/repos/{MAC_REPOSITORY}/releases/latest"
-RELEASES = f"https://github.com/{MAC_REPOSITORY}/releases"
 PUBLIC_KEY = bytes.fromhex("f77ec489d9f896c3b0238ff84dbfb02d30991a2558a11cf707cde4dd6b6a1997")
 APP = MAC_APP_NAME + ".app"
 

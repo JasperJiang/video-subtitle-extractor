@@ -6,7 +6,8 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from .media import LOG
+from backend.tools.ocr_common import ENGINES
+from .media import LOG, SubtitleTrack
 from .bilingual import Bilingual
 from .queue import MigrationPlan, Operation
 from .style import SubtitleStyle
@@ -30,11 +31,14 @@ class Entry:
     def decode(cls, data):
         plan = data["plan"]
         plan["operation"] = Operation[plan["operation"]]
+        if plan.get("ocr_engine", "paddle") not in ENGINES:
+            raise ValueError("无法识别任务的 OCR 引擎")
         for name in ("source", "target", "subtitle", "folder", "output"):
             if plan[name] is not None:
                 plan[name] = Path(plan[name])
         for name in ("area", "audio_tracks"):
             plan[name] = tuple(plan[name])
+        plan["embedded"] = tuple(SubtitleTrack(**track) for track in plan.get("embedded", ()))
         plan["style"] = SubtitleStyle(**plan["style"])
         if dual := plan.get("bilingual"):
             # 旧版保存了两个独立选区。恢复时用并集覆盖两种语言。
@@ -135,6 +139,7 @@ class Checkpoint:
                     raise ValueError(f"找不到输入文件 · {path}") from None
                 inputs.append((str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns))
         self.inputs = json.dumps(inputs)
+        self.track_count = len(plan.embedded)
 
     def write(self, stage, filename, content, skipped):
         with closing(self.store.connect()) as db, db:
@@ -142,6 +147,10 @@ class Checkpoint:
                        (self.uid, stage, self.inputs, filename, content, skipped))
 
     def save(self, stage, path, skipped=0):
+        if isinstance(path, tuple):
+            contents = [(p.suffix, p.read_text(encoding="utf-8")) for p in path]
+            self.write(stage, "tracks.json", json.dumps(contents, ensure_ascii=False).encode(), skipped)
+            return
         self.write(stage, path.name, path.read_bytes(), skipped)
 
     def restore(self, folder):
@@ -150,6 +159,22 @@ class Checkpoint:
                              (self.uid, self.inputs)).fetchone()
         if row:
             stage, filename, content, skipped = row
+            if stage in ("original", "aligned") and self.track_count > 1:
+                try:
+                    tracks = json.loads(content)
+                    if filename != "tracks.json" or len(tracks) != self.track_count:
+                        return None, None, 0
+                    paths = []
+                    for i, (suffix, text) in enumerate(tracks):
+                        if suffix not in (".srt", ".ass"):
+                            return None, None, 0
+                        path = folder / f"restored-{i}{suffix}"
+                        path.write_text(text, encoding="utf-8")
+                        read_subtitle(path)
+                        paths.append(path)
+                    return stage, tuple(paths), skipped
+                except (ValueError, TypeError):
+                    return None, None, 0
             suffix = Path(filename).suffix.lower()
             if stage in ("original", "aligned") and suffix in (".srt", ".ass"):
                 path = folder / ("restored" + suffix)

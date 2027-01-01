@@ -27,11 +27,10 @@ import subprocess
 from backend.config import *
 from backend.tools.hardware_accelerator import HardwareAccelerator
 from backend.tools import reformat
-from backend.tools.ocr import OcrRecogniser, crop_for_ocr, get_coordinates
+from backend.tools.ocr_common import crop_for_ocr, get_coordinates
 from backend.tools import subtitle_ocr
 from backend.tools.paddle_model_config import PaddleModelConfig
 from backend.tools.process_manager import ProcessManager
-from backend.tools.subtitle_detect import SubtitleDetect
 from backend.bean.subtitle_area import SubtitleArea
 import threading
 import platform
@@ -44,17 +43,23 @@ class SubtitleExtractor:
     视频字幕提取类
     """
 
-    def __init__(self, vd_path, *, work_dir=None, profile=None):
+    def __init__(self, vd_path, *, work_dir=None, profile=None, ocr_engine="paddle", languages=(), grouped=False):
         # 线程锁
         self.lock = threading.RLock()
         # 用户指定的字幕区域位置
         self.sub_area = None
         self.collect_boxes = False
         self.profile = profile
-        self.hardware_accelerator = HardwareAccelerator.instance()
+        self.grouped = grouped
+        self.shared_decode = False
+        self.reference_frame = None
+        self.ocr_engine = ocr_engine
+        self.languages = languages or (config.language.value,)
+        self.hardware_accelerator = (HardwareAccelerator() if ocr_engine == "vision"
+                                     else HardwareAccelerator.instance())
         # 是否使用硬件加速
         self.hardware_accelerator.set_enabled(config.hardwareAcceleration.value)
-        self.model_config = PaddleModelConfig(self.hardware_accelerator)
+        self.model_config = PaddleModelConfig(self.hardware_accelerator) if ocr_engine == "paddle" else None
         # 视频路径
         self.video_path = vd_path
         self.video_cap = cv2.VideoCapture(vd_path)
@@ -120,7 +125,8 @@ class SubtitleExtractor:
         self.update_progress(ocr=0, frame_extract=0, post=0)
         self.append_output('-----------------------------')
         # 打印识别语言与识别模式
-        self.append_output(f"  {tr['Main']['RecSubLang']}：{config.language.value}  |  {tr['Main']['RecMode']}：{config.mode.value}")
+        mode = "Apple Vision · 精准" if self.ocr_engine == "vision" else "PaddleOCR · "+config.mode.value
+        self.append_output(f"  {tr['Main']['RecSubLang']}：{' / '.join(self.languages)}  |  {tr['Main']['RecMode']}：{mode}")
         # 如果使用GPU加速，则打印GPU加速提示
         if self.hardware_accelerator.has_accelerator():
             self.append_output(f"  {tr['Main']['AcceleratorON'].format(self.hardware_accelerator.accelerator_name)}")
@@ -129,7 +135,8 @@ class SubtitleExtractor:
         self.append_output(f"  {tr['Main']['FrameCount']}：{self.frame_count}"
               f"  |  {tr['Main']['FrameRate']}：{self.fps}")
         # 打印加载模型信息
-        self.append_output(f"  DET: {os.path.basename(self.model_config.DET_MODEL_PATH)}  |  REC: {os.path.basename(self.model_config.REC_MODEL_PATH)}")
+        if self.model_config:
+            self.append_output(f"  DET: {os.path.basename(self.model_config.DET_MODEL_PATH)}  |  REC: {os.path.basename(self.model_config.REC_MODEL_PATH)}")
         self.append_output('-----------------------------')
         # 打印视频帧提取开始提示
         self.append_output(tr['Main']['StartProcessFrame'])
@@ -162,6 +169,10 @@ class SubtitleExtractor:
         # 等待子线程完成
         subtitle_ocr_process.join()
         if subtitle_ocr_process.exitcode != 0:
+            self.subtitle_ocr_task_queue.cancel_join_thread()
+            error_file = Path(str(self.raw_subtitle_path) + ".error")
+            if error_file.exists():
+                raise RuntimeError(error_file.read_text(encoding="utf-8"))
             raise RuntimeError(f"OCR process exited with code {subtitle_ocr_process.exitcode}")
         self.update_progress(ocr=100)
         # 打印完成提示
@@ -232,6 +243,10 @@ class SubtitleExtractor:
         ret, frame = self.video_cap.read()
         
         if ret:
+            if self.shared_decode:
+                from backend.tools.mac_video import supported
+                if supported(self.video_cap):
+                    self.reference_frame = frame.copy()
             # 如果有字幕区域，绘制矩形
             sub_area = self.sub_area
             if sub_area is not None:
@@ -282,6 +297,7 @@ class SubtitleExtractor:
         """
 
         # 仅逐帧检测分支需要这个模型，VideoSubFinder 路径无需重复加载。
+        from backend.tools.subtitle_detect import SubtitleDetect
         detector = SubtitleDetect(cpu_threads=self.profile.ocr if self.profile else None)
         # 当前视频帧的帧号
         current_frame_no = 0
@@ -452,7 +468,7 @@ class SubtitleExtractor:
                 except FileNotFoundError:
                     return
 
-        def vsf_output(out, ):
+        def vsf_output(out, cache=None):
             duration_ms = (self.frame_count / self.fps) * 1000
             last_total_ms = -1
             for line in iter(out.readline, b''):
@@ -466,6 +482,8 @@ class SubtitleExtractor:
                     if total_ms > last_total_ms:
                         frame_no = self._timestamp_to_frameno(total_ms)
                         task = (self.frame_count, frame_no, None, None, total_ms, config.subtitleArea.value)
+                        if cache is not None:
+                            task += (cache.take(total_ms),)
                         self.subtitle_ocr_task_queue.put(task)
                     last_total_ms = total_ms
                     if total_ms / duration_ms >= 1:
@@ -536,8 +554,12 @@ class SubtitleExtractor:
                         f"--open_video_{config.videoSubFinderDecoder.value.value.lower()}"])
             self.vsf_running = True
             try:
+                if self.reference_frame is not None:
+                    from backend.tools.mac_video import stream_to_finder
+                    stream_to_finder(self, cmd, vsf_output)
+                    return
                 p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                     start_new_session=True)
+                                     start_new_session=not self.grouped)
                 reader = Thread(target=vsf_output, daemon=True, args=(p.stderr,))
                 reader.start()
                 ProcessManager.instance().add_process(p)
@@ -950,6 +972,7 @@ class SubtitleExtractor:
         return area_text
 
     def _new_recogniser(self):
+        from backend.tools.ocr import OcrRecogniser
         return OcrRecogniser(area=self.sub_area if self.profile else None,
                              cpu_threads=self.profile.ocr if self.profile else None)
 
@@ -1068,10 +1091,12 @@ class SubtitleExtractor:
         options = {
             'REC_CHAR_TYPE': config.language.value,
             'MODE': config.mode.value,
+            'OCR_ENGINE': self.ocr_engine,
+            'LANGUAGES': self.languages,
             'PROFILE': self.profile,
             'PREVIEW': hasattr(self, 'preview_frame'),
             'LOSS_DIR': getattr(self, 'loss_dir', None),
-            'DROP_SCORE': config.dropScore.value / 100.0,
+            'DROP_SCORE': None if self.ocr_engine == "vision" else config.dropScore.value / 100.0,
             # 双语按文字框中心选行，允许识别框边缘略超出选区。
             'SUB_AREA_DEVIATION_RATE': float('inf') if self.collect_boxes else config.subtitleAreaDeviationRate.value / 100.0,
             'DEBUG_OCR_LOSS': config.debugOcrLoss.value,

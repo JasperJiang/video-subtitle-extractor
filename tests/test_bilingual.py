@@ -29,7 +29,7 @@ ZH = "晚上好，欢迎收看\n我是KMP新闻的宫下升"
 JA = "こんばんは、\nKMPニュース宮下昇です。"
 
 
-def fake_ocr(source, output, language, area, prefer, report, check, *, mode, collect_boxes, profile):
+def fake_ocr(source, output, language, area, prefer, report, check, *, mode, collect_boxes, profile, ocr_engine, languages):
     assert not prefer and collect_boxes
     rows = [(120, 460+i*80, 520+i*80, t) for i, t in enumerate((ZH+"\n"+JA).splitlines())]
     output.write_text(json.dumps([[500,1850,rows]]), encoding="utf-8")

@@ -1,0 +1,9 @@
+字幕工坊 / Subtitle Workshop
+
+This project is based on Video Subtitle Extractor (VSE).
+Upstream project: https://github.com/YaoFANGUK/video-subtitle-extractor
+Original attribution: ©Copyright 2020, YaoFANGUK, Jason Eric (UI)
+
+This distribution includes changes to the macOS interface, subtitle
+migration, OCR, task queue, packaging and update workflow.
+The Apache License 2.0 is included in LICENSE.
