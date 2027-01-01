@@ -8,8 +8,8 @@ from backend.tools.constant import SubtitleArea, VideoSubFinderDecoder
 import configparser
 
 # 仅正式发布时变更 VERSION。调试构建可单独递增 BUILD_NUMBER。
-VERSION = "2.3"
-BUILD_NUMBER = 2305
+VERSION = "2.4"
+BUILD_NUMBER = 2401
 
 # 硬件加速选项开关
 HARDWARD_ACCELERATION_OPTION = True
